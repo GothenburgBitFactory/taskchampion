@@ -190,57 +190,52 @@ impl<S: Storage> Replica<S> {
         if force || self.depmap.is_none() {
             // note: we can't use self.get_task here, as that depends on a
             // DependencyMap
+            let is_pending = |taskmap: &TaskMap| match taskmap
+                .get("status")
+                .map(|status| Status::from_taskmap(status))
+            {
+                Some(Status::Pending) => true,
+                #[cfg(feature = "iterative-tasks")]
+                Some(Status::Iterative) => true,
+                _ => false,
+            };
+
+            let ws = self.working_set().await?;
+
+            let tasks: HashMap<_, _> = if ws.is_empty() {
+                HashMap::new()
+            } else {
+                self.taskdb.get_pending_tasks().await?.into_iter().collect()
+            };
+            let mut pending: HashMap<_, _> = tasks
+                .iter()
+                .map(|(uuid, task)| (*uuid, is_pending(task)))
+                .collect();
 
             let mut dm = DependencyMap::new();
-            // temporary cache tracking whether tasks are considered Pending or not.
-            let mut is_pending_cache: HashMap<Uuid, bool> = HashMap::new();
-            let ws = self.working_set().await?;
-            // for each task in the working set
-            for i in 1..=ws.largest_index() {
-                // get the task UUID
-                if let Some(u) = ws.by_index(i) {
-                    // get the task
-                    if let Some(taskmap) = self.taskdb.get_task(u).await? {
-                        // search the task's keys
-                        for p in taskmap.keys() {
-                            // for one matching `dep_..`
-                            if let Some(dep_str) = p.strip_prefix("dep_") {
-                                // and extract the UUID from the key
-                                if let Ok(dep) = Uuid::parse_str(dep_str) {
-                                    // the dependency is pending if
-                                    let dep_pending = {
-                                        // we've determined this before and cached the result
-                                        if let Some(dep_pending) = is_pending_cache.get(&dep) {
-                                            *dep_pending
-                                        } else if let Some(dep_taskmap) =
-                                            // or if we get the task
-                                            self.taskdb.get_task(dep).await?
-                                        {
-                                            // and its status is "pending" or "iterative"
-                                            let dep_pending = match dep_taskmap
-                                                .get("status")
-                                                .map(|tm| Status::from_taskmap(tm))
-                                            {
-                                                Some(Status::Pending) => true,
-                                                #[cfg(feature = "iterative-tasks")]
-                                                Some(Status::Iterative) => true,
-                                                _ => false,
-                                            };
-                                            is_pending_cache.insert(dep, dep_pending);
-                                            dep_pending
-                                        } else {
-                                            false
-                                        }
-                                    };
-                                    if dep_pending {
-                                        dm.add_dependency(u, dep);
-                                    }
-                                }
-                            }
-                        }
+            for (_, uuid) in ws.iter() {
+                let Some(task) = tasks.get(&uuid) else {
+                    continue;
+                };
+                for dep in task
+                    .keys()
+                    .filter_map(|key| key.strip_prefix("dep_"))
+                    .filter_map(|value| Uuid::parse_str(value).ok())
+                {
+                    let dep_pending = if let Some(pending) = pending.get(&dep) {
+                        *pending
+                    } else {
+                        let value = self.taskdb.get_task(dep).await?;
+                        let value = value.as_ref().is_some_and(is_pending);
+                        pending.insert(dep, value);
+                        value
+                    };
+                    if dep_pending {
+                        dm.add_dependency(uuid, dep);
                     }
                 }
             }
+
             self.depmap = Some(Arc::new(dm));
         }
 
