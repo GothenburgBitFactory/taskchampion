@@ -9,7 +9,7 @@ use uuid::Uuid;
 pub struct DependencyMap {
     /// Edges of the dependency graph.  If (a, b) is in this array, then task a depends on task b.
     edges: Vec<(Uuid, Uuid)>,
-    // Edges indexed by endpoints.
+    // Indexes edges by their positions.
     dependencies: HashMap<Uuid, Vec<usize>>,
     dependents: HashMap<Uuid, Vec<usize>>,
 }

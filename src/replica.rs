@@ -190,6 +190,9 @@ impl<S: Storage> Replica<S> {
         if force || self.depmap.is_none() {
             // note: we can't use self.get_task here, as that depends on a
             // DependencyMap
+
+            // looks up task statuses and returns true for pending/iterative
+            // and false otherwise
             let is_pending = |taskmap: &TaskMap| match taskmap
                 .get("status")
                 .map(|status| Status::from_taskmap(status))
@@ -202,34 +205,49 @@ impl<S: Storage> Replica<S> {
 
             let ws = self.working_set().await?;
 
+            // HashMap<Uuid, TaskMap>
             let tasks: HashMap<_, _> = if ws.is_empty() {
                 HashMap::new()
             } else {
+                // this loads working set members, which can include members
+                // with stale statuses. filtering for status is done after,
+                // and tasks outside the working set use get_task(dep).
                 self.taskdb.get_pending_tasks().await?.into_iter().collect()
             };
+            // A temporary check which stores the status of those tasks
+            // we have already loaded.
             let mut pending: HashMap<_, _> = tasks
                 .iter()
                 .map(|(uuid, task)| (*uuid, is_pending(task)))
                 .collect();
 
             let mut dm = DependencyMap::new();
+            // for each task in the working set, in insertion order
             for (_, uuid) in ws.iter() {
+                // load the task's data
                 let Some(task) = tasks.get(&uuid) else {
                     continue;
                 };
+                // for each property associated with the task
                 for dep in task
-                    .keys()
+                    .keys() // look up the property names
+                    // find those with the prefix "dep_", discard those without it,
+                    // and strip the prefix
                     .filter_map(|key| key.strip_prefix("dep_"))
+                    // parse the UUID and drop it if invalid
                     .filter_map(|value| Uuid::parse_str(value).ok())
                 {
+                    // for each of these tasks, check if the status is already known
                     let dep_pending = if let Some(pending) = pending.get(&dep) {
                         *pending
                     } else {
+                        // if the status isn't already known, check that it is eligible
                         let value = self.taskdb.get_task(dep).await?;
                         let value = value.as_ref().is_some_and(is_pending);
                         pending.insert(dep, value);
                         value
                     };
+                    // add the dependency and update both indexes
                     if dep_pending {
                         dm.add_dependency(uuid, dep);
                     }
