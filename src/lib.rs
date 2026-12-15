@@ -33,3 +33,7 @@ pub use uuid::Uuid;
 
 /// Re-exported chrono module.
 pub use chrono;
+
+/// Re-exported type from the `rrule` crate, for use with [`Replica::set_time_zone`].
+#[cfg(feature = "iterative-tasks")]
+pub use rrule::Tz;

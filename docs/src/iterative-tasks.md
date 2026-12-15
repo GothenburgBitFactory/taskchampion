@@ -39,6 +39,8 @@ Front ends generally assume, but do not strictly enforce, that `due` >= `schedul
 
 When an iterative task is closed, the `due`, `scheduled`, `wait` and `until` are all advanced by the same amount of time if they exist. The advancement period is calculated for the highest priority date (the "anchor"), and then the others are moved forward by the same time delta. This preserves the spacing between them.
 
+These calculations use the local time zone, so a task due at 08:00 stays at 08:00 across daylight-saving changes. The local time zone is not available on WASM, where UTC is used instead. An application whose user is in a different time zone, such as a server, can choose one with `Replica::set_time_zone`. The time zone is not stored in the replica.
+
 Additionally, each iterative task records its position in the series in an `iter_count` property. This is used to end iterative tasks that have a specific number of iterations requested. 
 
 ## RRULE Based Iteration Definition
