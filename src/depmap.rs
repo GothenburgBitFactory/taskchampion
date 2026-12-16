@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use uuid::Uuid;
 
 /// DependencyMap stores information on task dependencies between pending tasks.
@@ -6,35 +7,39 @@ use uuid::Uuid;
 /// typically calculated once and re-used.
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct DependencyMap {
-    /// Edges of the dependency graph.  If (a, b) is in this array, then task a depends on task b.
-    edges: Vec<(Uuid, Uuid)>,
+    dependencies: HashMap<Uuid, Vec<Uuid>>,
+    dependents: HashMap<Uuid, Vec<Uuid>>,
 }
 
 impl DependencyMap {
     /// Create a new, empty DependencyMap.
     pub(super) fn new() -> Self {
-        Self { edges: Vec::new() }
+        Self {
+            dependencies: HashMap::new(),
+            dependents: HashMap::new(),
+        }
     }
 
     /// Add a dependency of a on b.
     pub(super) fn add_dependency(&mut self, a: Uuid, b: Uuid) {
-        self.edges.push((a, b));
+        self.dependencies.entry(a).or_default().push(b);
+        self.dependents.entry(b).or_default().push(a);
     }
 
     /// Return an iterator of Uuids on which task `deps_of` depends.  This is equivalent to
     /// `task.get_dependencies()`.
     pub fn dependencies(&self, dep_of: Uuid) -> impl Iterator<Item = Uuid> + '_ {
-        self.edges
-            .iter()
-            .filter_map(move |(a, b)| if a == &dep_of { Some(*b) } else { None })
+        self.dependencies
+            .get(&dep_of)
+            .into_iter()
+            .flatten()
+            .copied()
     }
 
     /// Return an iterator of Uuids of tasks that depend on `dep_on`
     /// `task.get_dependencies()`.
     pub fn dependents(&self, dep_on: Uuid) -> impl Iterator<Item = Uuid> + '_ {
-        self.edges
-            .iter()
-            .filter_map(move |(a, b)| if b == &dep_on { Some(*a) } else { None })
+        self.dependents.get(&dep_on).into_iter().flatten().copied()
     }
 }
 
@@ -80,5 +85,21 @@ mod test {
             dm.dependents(t).collect::<HashSet<_>>(),
             HashSet::from([uuid1, uuid2])
         );
+    }
+
+    #[test]
+    fn depmap_preserves_order_and_duplicates() {
+        let [a, b, c, missing] = std::array::from_fn(|_| Uuid::new_v4());
+        let mut map = DependencyMap::new();
+
+        for (source, target) in [(a, c), (b, c), (a, b), (a, c), (a, a), (c, a)] {
+            map.add_dependency(source, target);
+        }
+
+        assert_eq!(map.dependencies(a).collect::<Vec<_>>(), [c, b, c, a]);
+        assert_eq!(map.dependents(c).collect::<Vec<_>>(), [a, b, a]);
+        assert_eq!(map.dependents(a).collect::<Vec<_>>(), [a, c]);
+        assert!(map.dependencies(missing).next().is_none());
+        assert!(map.dependents(missing).next().is_none());
     }
 }

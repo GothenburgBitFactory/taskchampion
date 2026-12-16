@@ -191,56 +191,69 @@ impl<S: Storage> Replica<S> {
             // note: we can't use self.get_task here, as that depends on a
             // DependencyMap
 
-            let mut dm = DependencyMap::new();
-            // temporary cache tracking whether tasks are considered Pending or not.
-            let mut is_pending_cache: HashMap<Uuid, bool> = HashMap::new();
+            // looks up task statuses and returns true for pending/iterative
+            // and false otherwise
+            let is_pending = |taskmap: &TaskMap| match taskmap
+                .get("status")
+                .map(|status| Status::from_taskmap(status))
+            {
+                Some(Status::Pending) => true,
+                #[cfg(feature = "iterative-tasks")]
+                Some(Status::Iterative) => true,
+                _ => false,
+            };
+
             let ws = self.working_set().await?;
-            // for each task in the working set
-            for i in 1..=ws.largest_index() {
-                // get the task UUID
-                if let Some(u) = ws.by_index(i) {
-                    // get the task
-                    if let Some(taskmap) = self.taskdb.get_task(u).await? {
-                        // search the task's keys
-                        for p in taskmap.keys() {
-                            // for one matching `dep_..`
-                            if let Some(dep_str) = p.strip_prefix("dep_") {
-                                // and extract the UUID from the key
-                                if let Ok(dep) = Uuid::parse_str(dep_str) {
-                                    // the dependency is pending if
-                                    let dep_pending = {
-                                        // we've determined this before and cached the result
-                                        if let Some(dep_pending) = is_pending_cache.get(&dep) {
-                                            *dep_pending
-                                        } else if let Some(dep_taskmap) =
-                                            // or if we get the task
-                                            self.taskdb.get_task(dep).await?
-                                        {
-                                            // and its status is "pending" or "iterative"
-                                            let dep_pending = match dep_taskmap
-                                                .get("status")
-                                                .map(|tm| Status::from_taskmap(tm))
-                                            {
-                                                Some(Status::Pending) => true,
-                                                #[cfg(feature = "iterative-tasks")]
-                                                Some(Status::Iterative) => true,
-                                                _ => false,
-                                            };
-                                            is_pending_cache.insert(dep, dep_pending);
-                                            dep_pending
-                                        } else {
-                                            false
-                                        }
-                                    };
-                                    if dep_pending {
-                                        dm.add_dependency(u, dep);
-                                    }
-                                }
-                            }
-                        }
+
+            // HashMap<Uuid, TaskMap>
+            let tasks: HashMap<_, _> = if ws.is_empty() {
+                HashMap::new()
+            } else {
+                // this loads working set members, which can include members
+                // with stale statuses. filtering for status is done after,
+                // and tasks outside the working set use get_task(dep).
+                self.taskdb.get_pending_tasks().await?.into_iter().collect()
+            };
+            // A temporary check which stores the status of those tasks
+            // we have already loaded.
+            let mut pending: HashMap<_, _> = tasks
+                .iter()
+                .map(|(uuid, task)| (*uuid, is_pending(task)))
+                .collect();
+
+            let mut dm = DependencyMap::new();
+            // for each task in the working set, in insertion order
+            for (_, uuid) in ws.iter() {
+                // load the task's data
+                let Some(task) = tasks.get(&uuid) else {
+                    continue;
+                };
+                // for each property associated with the task
+                for dep in task
+                    .keys() // look up the property names
+                    // find those with the prefix "dep_", discard those without it,
+                    // and strip the prefix
+                    .filter_map(|key| key.strip_prefix("dep_"))
+                    // parse the UUID and drop it if invalid
+                    .filter_map(|value| Uuid::parse_str(value).ok())
+                {
+                    // for each of these tasks, check if the status is already known
+                    let dep_pending = if let Some(pending) = pending.get(&dep) {
+                        *pending
+                    } else {
+                        // if the status isn't already known, check that it is eligible
+                        let value = self.taskdb.get_task(dep).await?;
+                        let value = value.as_ref().is_some_and(is_pending);
+                        pending.insert(dep, value);
+                        value
+                    };
+                    // add the dependency and update both indexes
+                    if dep_pending {
+                        dm.add_dependency(uuid, dep);
                     }
                 }
             }
+
             self.depmap = Some(Arc::new(dm));
         }
 
