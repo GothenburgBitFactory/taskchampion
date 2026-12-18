@@ -126,16 +126,14 @@ impl InnerTxn {
 
     async fn get_next_working_set_number(&self) -> Result<usize> {
         let working_set = self.idb_txn()?.object_store(schema::WORKING_SET)?;
-        let mut max: usize = 0;
-        let mut maybe_cursor = working_set.open_key_cursor(None, None)?.await?;
-        while let Some(cursor) = maybe_cursor {
-            let i = cursor.key()?.as_f64().ok_or_else(invalid)? as usize;
-            if i > max {
-                max = i;
-            }
-            maybe_cursor = cursor.next(None)?.await?;
+        // Keys sort numerically, so the first key in reverse order is the highest.
+        let maybe_cursor = working_set
+            .open_key_cursor(None, Some(CursorDirection::Prev))?
+            .await?;
+        match maybe_cursor {
+            Some(cursor) => Ok(cursor.key()?.as_f64().ok_or_else(invalid)? as usize + 1),
+            None => Ok(1),
         }
-        Ok(max + 1)
     }
 }
 
