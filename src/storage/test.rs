@@ -47,6 +47,11 @@ macro_rules! storage_tests_base {
         }
 
         #[$macro]
+        async fn working_set_numbering() -> $crate::errors::Result<()> {
+            $crate::storage::test::working_set_numbering($storage).await
+        }
+
+        #[$macro]
         async fn clear_working_set() -> $crate::errors::Result<()> {
             $crate::storage::test::clear_working_set($storage).await
         }
@@ -195,6 +200,54 @@ pub(super) async fn add_to_working_set(mut storage: impl Storage) -> Result<()> 
         let ws = txn.get_working_set().await?;
         assert_eq!(ws, vec![None, Some(uuid1), Some(uuid2)]);
     }
+
+    Ok(())
+}
+
+/// A new item gets the index after the highest one in use, regardless of gaps.
+pub(super) async fn working_set_numbering(mut storage: impl Storage) -> Result<()> {
+    async fn add(storage: &mut impl Storage) -> Result<usize> {
+        let uuid = Uuid::new_v4();
+        let mut txn = storage.txn().await?;
+        let index = txn.add_to_working_set(uuid).await?;
+        txn.commit().await?;
+        drop(txn);
+
+        // The new item is the last one, at the returned index.
+        let ws = storage.txn().await?.get_working_set().await?;
+        assert_eq!(ws.len(), index + 1);
+        assert_eq!(ws[index], Some(uuid));
+        Ok(index)
+    }
+
+    async fn remove(storage: &mut impl Storage, index: usize) -> Result<()> {
+        let mut txn = storage.txn().await?;
+        txn.set_working_set_item(index, None).await?;
+        txn.commit().await
+    }
+
+    // Use enough items that indexes sorted as strings would be out of order.
+    for i in 1..=11 {
+        assert_eq!(add(&mut storage).await?, i);
+    }
+
+    // Gaps are not filled.
+    remove(&mut storage, 1).await?;
+    remove(&mut storage, 5).await?;
+    assert_eq!(add(&mut storage).await?, 12);
+
+    // Indexes above the highest remaining item are used again.
+    remove(&mut storage, 11).await?;
+    remove(&mut storage, 12).await?;
+    assert_eq!(add(&mut storage).await?, 11);
+
+    // Clearing the working set starts again at 1.
+    {
+        let mut txn = storage.txn().await?;
+        txn.clear_working_set().await?;
+        txn.commit().await?;
+    }
+    assert_eq!(add(&mut storage).await?, 1);
 
     Ok(())
 }
