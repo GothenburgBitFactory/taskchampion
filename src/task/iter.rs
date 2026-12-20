@@ -34,6 +34,22 @@ pub(super) fn selects_within_period(rule: &RRule<Unvalidated>) -> bool {
         || !rule.get_by_second().is_empty()
 }
 
+/// The rule's `BYDAY` value, with every ordinal written out.
+///
+/// rrule writes `NWeekday::Nth(1, Thu)` as `TH`, which reads back as every
+/// Thursday rather than the first (fmeringdal/rust-rrule#148), so this
+/// writes the ordinal itself.
+fn by_day(rule: &RRule<Unvalidated>) -> String {
+    rule.get_by_weekday()
+        .iter()
+        .map(|day| match day {
+            NWeekday::Nth(n, d) => format!("{n}{}", NWeekday::Every(*d)),
+            every => every.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 /// A copy of `rule` with any `COUNT` removed.
 pub(super) fn without_count(rule: &RRule<Unvalidated>) -> Result<RRule<Unvalidated>> {
     if rule.get_count().is_none() {
@@ -43,6 +59,13 @@ pub(super) fn without_count(rule: &RRule<Unvalidated>) -> Result<RRule<Unvalidat
         .to_string()
         .split(';')
         .filter(|part| !part.starts_with("COUNT="))
+        .map(|part| {
+            if part.starts_with("BYDAY=") {
+                format!("BYDAY={}", by_day(rule))
+            } else {
+                part.to_string()
+            }
+        })
         .collect::<Vec<_>>()
         .join(";");
     RRule::<Unvalidated>::from_str(&stripped).map_err(|e| {
@@ -429,6 +452,26 @@ mod test {
         // fall back to interval 1.
         let result = str2rrule("100000week");
         assert!(matches!(result, Err(Error::Usage(_))));
+    }
+
+    #[test]
+    fn without_count_keeps_first_weekday() {
+        let rule = str2rrule("FREQ=MONTHLY;BYDAY=1TH;COUNT=3").unwrap();
+        let rule = without_count(&rule).unwrap();
+        assert_eq!(rule.get_count(), None);
+        assert_eq!(rule.get_by_weekday(), &vec![NWeekday::Nth(1, Weekday::Thu)]);
+    }
+
+    #[test]
+    fn without_count_keeps_mixed_weekdays() {
+        let rule = str2rrule("FREQ=MONTHLY;BYDAY=1MO,-1FR,WE;COUNT=5").unwrap();
+        let rule = without_count(&rule).unwrap();
+        assert_eq!(rule.get_count(), None);
+        let days = rule.get_by_weekday();
+        assert!(days.contains(&NWeekday::Nth(1, Weekday::Mon)));
+        assert!(days.contains(&NWeekday::Nth(-1, Weekday::Fri)));
+        assert!(days.contains(&NWeekday::Every(Weekday::Wed)));
+        assert_eq!(days.len(), 3);
     }
 
     #[test]
