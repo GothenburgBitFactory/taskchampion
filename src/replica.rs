@@ -145,20 +145,21 @@ impl<S: Storage> Replica<S> {
     ///
     /// This does not include [configuration records](Replica::get_config).
     pub async fn all_task_uuids(&mut self) -> Result<Vec<Uuid>> {
-        // Configuration records can only be recognized by their content, so this loads all
-        // tasks.
-        Ok(self
-            .all_task_maps()
-            .await?
-            .into_iter()
-            .map(|(uuid, _)| uuid)
-            .collect())
+        let mut res = Vec::new();
+        for uuid in self.taskdb.all_task_uuids().await? {
+            // Only v5 UUIDs can be configuration records, so only those need to be loaded.
+            if is_v5(uuid) && self.get_task_map(uuid).await?.is_none() {
+                continue;
+            }
+            res.push(uuid);
+        }
+        Ok(res)
     }
 
     /// Get all tasks from storage, omitting configuration records.
     async fn all_task_maps(&mut self) -> Result<Vec<(Uuid, TaskMap)>> {
         let mut tasks = self.taskdb.all_tasks().await?;
-        tasks.retain(|(_, tm)| !is_config_record(tm));
+        tasks.retain(|(uuid, tm)| !is_config_record(*uuid, tm));
         Ok(tasks)
     }
 
@@ -168,7 +169,7 @@ impl<S: Storage> Replica<S> {
             .taskdb
             .get_task(uuid)
             .await?
-            .filter(|tm| !is_config_record(tm)))
+            .filter(|tm| !is_config_record(uuid, tm)))
     }
 
     /// Get an array containing all pending tasks
@@ -592,8 +593,15 @@ impl<S: Storage> Replica<S> {
 }
 
 /// Check whether a task is a configuration record, which the task-oriented methods omit.
-fn is_config_record(tm: &TaskMap) -> bool {
-    tm.get("status").is_some_and(|s| s == config::CONFIG_STATUS)
+///
+/// Configuration records always have a v5 UUID, so a record with another kind of UUID is a task
+/// whatever its status.
+fn is_config_record(uuid: Uuid, tm: &TaskMap) -> bool {
+    is_v5(uuid) && tm.get("status").is_some_and(|s| s == config::CONFIG_STATUS)
+}
+
+fn is_v5(uuid: Uuid) -> bool {
+    uuid.get_version_num() == 5
 }
 
 #[cfg(test)]
@@ -1264,6 +1272,24 @@ mod tests {
         assert!(rep.get_task_data(config_uuid).await.unwrap().is_none());
         assert!(rep.get_task(task_uuid).await.unwrap().is_some());
         assert!(rep.get_task_data(task_uuid).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn config_status_on_v4_uuid_is_a_task() {
+        // Only v5 UUIDs can be configuration records.
+        let mut rep = Replica::new(InMemoryStorage::new());
+        let uuid = Uuid::new_v4();
+        let mut ops = Operations::new();
+        let mut t = rep.create_task(uuid, &mut ops).await.unwrap();
+        t.set_status(Status::Unknown("config".into()), &mut ops)
+            .unwrap();
+        rep.commit_operations(ops).await.unwrap();
+
+        assert_eq!(rep.all_tasks().await.unwrap().len(), 1);
+        assert_eq!(rep.all_task_data().await.unwrap().len(), 1);
+        assert_eq!(rep.all_task_uuids().await.unwrap(), vec![uuid]);
+        assert!(rep.get_task(uuid).await.unwrap().is_some());
+        assert!(rep.get_task_data(uuid).await.unwrap().is_some());
     }
 
     #[tokio::test]
