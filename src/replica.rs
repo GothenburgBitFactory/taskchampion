@@ -1,3 +1,4 @@
+use crate::config::{self, Config};
 use crate::depmap::DependencyMap;
 use crate::errors::Result;
 use crate::operation::{Operation, Operations};
@@ -118,27 +119,56 @@ impl<S: Storage> Replica<S> {
     }
 
     /// Get all tasks represented as a map keyed by UUID
+    ///
+    /// This does not include [configuration records](Replica::get_config).
     pub async fn all_tasks(&mut self) -> Result<HashMap<Uuid, Task>> {
         let depmap = self.dependency_map(false).await?;
         let mut res = HashMap::new();
-        for (uuid, tm) in self.taskdb.all_tasks().await?.drain(..) {
+        for (uuid, tm) in self.all_task_maps().await? {
             res.insert(uuid, Task::new(TaskData::new(uuid, tm), depmap.clone()));
         }
         Ok(res)
     }
 
     /// Get all task represented as a map of [`TaskData`] keyed by UUID
+    ///
+    /// This does not include [configuration records](Replica::get_config).
     pub async fn all_task_data(&mut self) -> Result<HashMap<Uuid, TaskData>> {
         let mut res = HashMap::new();
-        for (uuid, tm) in self.taskdb.all_tasks().await?.drain(..) {
+        for (uuid, tm) in self.all_task_maps().await? {
             res.insert(uuid, TaskData::new(uuid, tm));
         }
         Ok(res)
     }
 
     /// Get the UUIDs of all tasks
+    ///
+    /// This does not include [configuration records](Replica::get_config).
     pub async fn all_task_uuids(&mut self) -> Result<Vec<Uuid>> {
-        self.taskdb.all_task_uuids().await
+        // Configuration records can only be recognized by their content, so this loads all
+        // tasks.
+        Ok(self
+            .all_task_maps()
+            .await?
+            .into_iter()
+            .map(|(uuid, _)| uuid)
+            .collect())
+    }
+
+    /// Get all tasks from storage, omitting configuration records.
+    async fn all_task_maps(&mut self) -> Result<Vec<(Uuid, TaskMap)>> {
+        let mut tasks = self.taskdb.all_tasks().await?;
+        tasks.retain(|(_, tm)| !is_config_record(tm));
+        Ok(tasks)
+    }
+
+    /// Get a task from storage, or None if it does not exist or is a configuration record.
+    async fn get_task_map(&mut self, uuid: Uuid) -> Result<Option<TaskMap>> {
+        Ok(self
+            .taskdb
+            .get_task(uuid)
+            .await?
+            .filter(|tm| !is_config_record(tm)))
     }
 
     /// Get an array containing all pending tasks
@@ -262,22 +292,43 @@ impl<S: Storage> Replica<S> {
     }
 
     /// Get an existing task by its UUID
+    ///
+    /// This returns None for a [configuration record](Replica::get_config).
     pub async fn get_task(&mut self, uuid: Uuid) -> Result<Option<Task>> {
         let depmap = self.dependency_map(false).await?;
         Ok(self
-            .taskdb
-            .get_task(uuid)
+            .get_task_map(uuid)
             .await?
             .map(move |tm| Task::new(TaskData::new(uuid, tm), depmap)))
     }
 
     /// Get an existing task by its UUID, as a [`TaskData`](crate::TaskData).
+    ///
+    /// This returns None for a [configuration record](Replica::get_config).
     pub async fn get_task_data(&mut self, uuid: Uuid) -> Result<Option<TaskData>> {
         Ok(self
+            .get_task_map(uuid)
+            .await?
+            .map(move |tm| TaskData::new(uuid, tm)))
+    }
+
+    /// Get the replica configuration for the given topic.
+    ///
+    /// Configuration is stored in the replica and synchronized like tasks, but is not
+    /// returned by the methods that query tasks. If no settings exist for the topic, the
+    /// result is empty. See [`Config`] for details.
+    ///
+    /// Topic names consist of lowercase ASCII letters, digits, and `-`, optionally with a
+    /// leading `_` for private or experimental topics. Other names are an error.
+    pub async fn get_config(&mut self, topic: &str) -> Result<Config> {
+        config::validate_topic(topic)?;
+        let uuid = config::config_uuid(topic);
+        let data = self
             .taskdb
             .get_task(uuid)
             .await?
-            .map(move |tm| TaskData::new(uuid, tm)))
+            .map(|tm| TaskData::new(uuid, tm));
+        Ok(Config::new(topic.to_string(), data))
     }
 
     /// Get the operations that led to the given task.
@@ -538,6 +589,11 @@ impl<S: Storage> Replica<S> {
     pub async fn num_undo_points(&mut self) -> Result<usize> {
         self.taskdb.num_undo_points().await
     }
+}
+
+/// Check whether a task is a configuration record, which the task-oriented methods omit.
+fn is_config_record(tm: &TaskMap) -> bool {
+    tm.get("status").is_some_and(|s| s == config::CONFIG_STATUS)
 }
 
 #[cfg(test)]
@@ -1137,6 +1193,124 @@ mod tests {
         assert!(rep.get_task_data(keeper_uuid2).await.unwrap().is_some());
         assert!(rep.get_task_data(keeper_uuid3).await.unwrap().is_some());
         assert!(rep.get_task_data(goner_uuid4).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn config_get_empty() {
+        let mut rep = Replica::new(InMemoryStorage::new());
+        let config = rep.get_config("topic").await.unwrap();
+        assert_eq!(config.topic(), "topic");
+        assert_eq!(config.get("key"), None);
+        assert_eq!(config.keys().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn config_set_get_unset() {
+        let mut rep = Replica::new(InMemoryStorage::new());
+
+        let mut config = rep.get_config("topic").await.unwrap();
+        let mut ops = Operations::new();
+        config.set("k1", Some("v1".into()), &mut ops).unwrap();
+        config.set("k2", Some("v2".into()), &mut ops).unwrap();
+        assert_eq!(config.get("k1"), Some("v1"));
+
+        // Not stored until committed.
+        let fresh = rep.get_config("topic").await.unwrap();
+        assert_eq!(fresh.get("k1"), None);
+
+        rep.commit_operations(ops).await.unwrap();
+        let mut config = rep.get_config("topic").await.unwrap();
+        assert_eq!(config.get("k1"), Some("v1"));
+        assert_eq!(config.get("k2"), Some("v2"));
+        let mut keys: Vec<_> = config.keys().collect();
+        keys.sort();
+        assert_eq!(keys, vec!["k1", "k2"]);
+
+        // Other topics are separate.
+        let other = rep.get_config("other").await.unwrap();
+        assert_eq!(other.get("k1"), None);
+
+        let mut ops = Operations::new();
+        config.set("k1", None, &mut ops).unwrap();
+        rep.commit_operations(ops).await.unwrap();
+        let config = rep.get_config("topic").await.unwrap();
+        assert_eq!(config.get("k1"), None);
+        assert_eq!(config.keys().collect::<Vec<_>>(), vec!["k2"]);
+    }
+
+    #[tokio::test]
+    async fn config_hidden_from_tasks() {
+        let mut rep = Replica::new(InMemoryStorage::new());
+
+        let task_uuid = Uuid::new_v4();
+        let mut ops = Operations::new();
+        let mut t = rep.create_task(task_uuid, &mut ops).await.unwrap();
+        t.set_status(Status::Pending, &mut ops).unwrap();
+        let mut config = rep.get_config("topic").await.unwrap();
+        config.set("key", Some("value".into()), &mut ops).unwrap();
+        rep.commit_operations(ops).await.unwrap();
+
+        let config_uuid = config::config_uuid("topic");
+        // The record is in storage ..
+        assert!(rep.taskdb.get_task(config_uuid).await.unwrap().is_some());
+
+        // .. but not returned as a task.
+        let all_tasks = rep.all_tasks().await.unwrap();
+        assert_eq!(all_tasks.keys().collect::<Vec<_>>(), vec![&task_uuid]);
+        let all_task_data = rep.all_task_data().await.unwrap();
+        assert_eq!(all_task_data.keys().collect::<Vec<_>>(), vec![&task_uuid]);
+        assert_eq!(rep.all_task_uuids().await.unwrap(), vec![task_uuid]);
+        assert!(rep.get_task(config_uuid).await.unwrap().is_none());
+        assert!(rep.get_task_data(config_uuid).await.unwrap().is_none());
+        assert!(rep.get_task(task_uuid).await.unwrap().is_some());
+        assert!(rep.get_task_data(task_uuid).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn config_undo() -> Result<()> {
+        let mut rep = Replica::new(InMemoryStorage::new());
+
+        let mut ops = Operations::new();
+        ops.push(Operation::UndoPoint);
+        let mut config = rep.get_config("topic").await?;
+        config.set("key", Some("value".into()), &mut ops)?;
+        rep.commit_operations(ops).await?;
+        assert_eq!(rep.get_config("topic").await?.get("key"), Some("value"));
+
+        let ops = rep.get_undo_operations().await?;
+        assert!(rep.commit_reversed_operations(ops).await?);
+        assert_eq!(rep.get_config("topic").await?.get("key"), None);
+        assert!(rep
+            .taskdb
+            .get_task(config::config_uuid("topic"))
+            .await?
+            .is_none());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn config_invalid_topic() {
+        let mut rep = Replica::new(InMemoryStorage::new());
+        for topic in ["", "_", "Topic", "my topic", "a_b"] {
+            assert!(
+                matches!(rep.get_config(topic).await, Err(Error::Usage(_))),
+                "{topic:?} should be rejected"
+            );
+        }
+        assert!(rep.get_config("_experiment-1").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn config_status_reserved() {
+        let mut rep = Replica::new(InMemoryStorage::new());
+        let mut config = rep.get_config("topic").await.unwrap();
+        let mut ops = Operations::new();
+        assert!(matches!(
+            config.set("status", Some("pending".into()), &mut ops),
+            Err(Error::Usage(_))
+        ));
+        assert!(ops.is_empty());
     }
 
     #[tokio::test]

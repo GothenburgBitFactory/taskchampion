@@ -83,12 +83,6 @@ impl<S: Storage> TaskDb<S> {
         txn.all_tasks().await
     }
 
-    /// Get the UUIDs of all tasks
-    pub(crate) async fn all_task_uuids(&mut self) -> Result<Vec<Uuid>> {
-        let mut txn = self.storage.txn().await?;
-        txn.all_task_uuids().await
-    }
-
     /// Get the working set
     pub(crate) async fn working_set(&mut self) -> Result<Vec<Option<Uuid>>> {
         let mut txn = self.storage.txn().await?;

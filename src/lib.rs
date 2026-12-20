@@ -5,6 +5,7 @@
 #![deny(clippy::dbg_macro)]
 #![doc = include_str!("crate-doc.md")]
 
+mod config;
 mod depmap;
 mod errors;
 mod operation;
@@ -16,6 +17,7 @@ mod taskdb;
 mod utils;
 mod workingset;
 
+pub use config::Config;
 pub use depmap::DependencyMap;
 pub use errors::Error;
 pub use operation::{Operation, Operations};
