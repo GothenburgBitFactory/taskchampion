@@ -105,8 +105,11 @@ impl SyncOp {
                     timestamp: timestamp2,
                 },
             ) if uuid1 == uuid2 && property1 == property2 => {
-                // if the value is the same, there's no conflict
-                if value1 == value2 {
+                // identical updates have the same effect, so neither needs to be applied again.
+                // Equal values with different timestamps are still separate updates: the later
+                // one must survive, as it may yet meet an update from a third replica that
+                // falls between the two.
+                if value1 == value2 && timestamp1 == timestamp2 {
                     (None, None)
                 } else if timestamp1 < timestamp2 {
                     // prefer the later modification
@@ -398,6 +401,51 @@ mod test {
                 timestamp,
             }),
             None,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_related_updates_identical() {
+        let uuid = Uuid::new_v4();
+        let timestamp = Utc::now();
+        let update = Update {
+            uuid,
+            property: "abc".into(),
+            value: Some("true".into()),
+            timestamp,
+        };
+
+        test_transform(Some(Create { uuid }), update.clone(), update, None, None).await;
+    }
+
+    #[tokio::test]
+    async fn test_related_updates_same_value_keeps_later() {
+        let uuid = Uuid::new_v4();
+        let timestamp1 = Utc::now();
+        let timestamp2 = timestamp1 + Duration::seconds(10);
+
+        test_transform(
+            Some(Create { uuid }),
+            Update {
+                uuid,
+                property: "abc".into(),
+                value: Some("true".into()),
+                timestamp: timestamp1,
+            },
+            Update {
+                uuid,
+                property: "abc".into(),
+                value: Some("true".into()),
+                timestamp: timestamp2,
+            },
+            None,
+            Some(Update {
+                uuid,
+                property: "abc".into(),
+                value: Some("true".into()),
+                timestamp: timestamp2,
+            }),
         )
         .await;
     }
