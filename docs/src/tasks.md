@@ -42,6 +42,8 @@ The following keys, and key formats, are defined:
 
 Note that while TaskChampion recognizes "R" as a status, it does not implement recurrence directly.
 
+A status of `config` marks a [replica configuration](./config.md) record rather than a task.
+
 ### Iterative Tasks
 
 Iterative tasks, described in [Iterative Tasks](./iterative-tasks.md), are the one form of repetition TaskChampion does implement, under the `iterative` status. They use three further keys.
