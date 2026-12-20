@@ -6,7 +6,7 @@ use crate::storage::sqlite::{schema, SqliteError, StoredUuid};
 use crate::storage::{TaskMap, VersionId, DEFAULT_BASE_VERSION};
 use anyhow::Context;
 use async_trait::async_trait;
-use rusqlite::types::{FromSql, ToSql};
+use rusqlite::types::{Assign, FromSql, ToSql};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use std::path::Path;
 use uuid::Uuid;
@@ -25,10 +25,10 @@ impl FromSql for StoredTaskMap {
 
 /// Stores TaskMap in string column
 impl ToSql for StoredTaskMap {
-    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+    fn to_sql(&self, a: Assign) -> rusqlite::Result<()> {
         let s = serde_json::to_string(&self.0)
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-        Ok(s.into())
+        s.to_sql(a)
     }
 }
 
@@ -43,10 +43,27 @@ impl FromSql for Operation {
 
 /// Parses Operation stored as JSON in string column
 impl ToSql for Operation {
-    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+    fn to_sql(&self, a: Assign) -> rusqlite::Result<()> {
         let s = serde_json::to_string(&self)
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-        Ok(s.into())
+        s.to_sql(a)
+    }
+}
+
+/// Conversion from Uuid stored as a string (rusqlite's uuid feature stores as binary blob)
+impl FromSql for StoredUuid {
+    fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
+        let u = Uuid::parse_str(value.as_str()?)
+            .map_err(|_| rusqlite::types::FromSqlError::InvalidType)?;
+        Ok(StoredUuid(u))
+    }
+}
+
+/// Store Uuid as string in database
+impl ToSql for StoredUuid {
+    fn to_sql(&self, a: Assign) -> rusqlite::Result<()> {
+        let s = self.0.to_string();
+        s.to_sql(a)
     }
 }
 
