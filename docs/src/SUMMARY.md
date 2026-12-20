@@ -4,6 +4,7 @@
 - [Usage](./usage.md)
 - [Task Model](./tasks.md)
   * [Iterative Tasks](./iterative-tasks.md)
+- [Replica Configuration](./config.md)
 - [Synchronization and the Sync Server](./sync.md)
   * [Synchronization Model](./sync-model.md)
   * [Snapshots](./snapshots.md)
