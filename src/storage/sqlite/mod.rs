@@ -4,8 +4,6 @@ use crate::storage::send_wrapper::Wrapper;
 use crate::storage::sqlite::inner::SqliteStorageInner;
 use crate::storage::{Storage, StorageTxn};
 use async_trait::async_trait;
-use rusqlite::types::FromSql;
-use rusqlite::ToSql;
 use std::path::Path;
 use uuid::Uuid;
 
@@ -22,23 +20,6 @@ pub(crate) enum SqliteError {
 
 /// Newtype to allow implementing `FromSql` for foreign `uuid::Uuid`
 pub(crate) struct StoredUuid(pub(crate) Uuid);
-
-/// Conversion from Uuid stored as a string (rusqlite's uuid feature stores as binary blob)
-impl FromSql for StoredUuid {
-    fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
-        let u = Uuid::parse_str(value.as_str()?)
-            .map_err(|_| rusqlite::types::FromSqlError::InvalidType)?;
-        Ok(StoredUuid(u))
-    }
-}
-
-/// Store Uuid as string in database
-impl ToSql for StoredUuid {
-    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
-        let s = self.0.to_string();
-        Ok(s.into())
-    }
-}
 
 /// SqliteStorage stores task data in a file on disk.
 pub struct SqliteStorage(Wrapper);
