@@ -77,6 +77,10 @@ pub struct Replica<S: Storage> {
 
     /// The dependency map for this replica, if it has been calculated.
     depmap: Option<Arc<DependencyMap>>,
+
+    /// The time zone used to schedule iterative tasks, or None for the default.
+    #[cfg(feature = "iterative-tasks")]
+    time_zone: Option<rrule::Tz>,
 }
 
 impl<S: Storage> Replica<S> {
@@ -85,7 +89,31 @@ impl<S: Storage> Replica<S> {
             taskdb: TaskDb::new(storage),
             added_undo_point: false,
             depmap: None,
+            #[cfg(feature = "iterative-tasks")]
+            time_zone: None,
         }
+    }
+
+    /// Set the time zone used to schedule iterative tasks.
+    ///
+    /// The next occurrence of an iterative task is computed in this time zone, so that, for
+    /// example, a daily task due at 08:00 stays at 08:00 across daylight-saving changes. By
+    /// default, or when set to `None`, this is the local time zone of the current process, or UTC
+    /// on WASM, where the local time zone is not available.
+    ///
+    /// This setting is not stored in the replica. It applies to [`Task`]s created or fetched after
+    /// this call, and not to existing [`Task`] values.
+    #[cfg(feature = "iterative-tasks")]
+    pub fn set_time_zone(&mut self, time_zone: Option<rrule::Tz>) {
+        self.time_zone = time_zone;
+    }
+
+    /// Make a [`Task`] that uses this replica's settings.
+    fn make_task(&self, data: TaskData, depmap: Arc<DependencyMap>) -> Task {
+        let task = Task::new(data, depmap);
+        #[cfg(feature = "iterative-tasks")]
+        let task = task.with_time_zone(self.time_zone);
+        task
     }
 
     /// Update an existing task.  If the value is Some, the property is added or updated.  If the
@@ -122,7 +150,10 @@ impl<S: Storage> Replica<S> {
         let depmap = self.dependency_map(false).await?;
         let mut res = HashMap::new();
         for (uuid, tm) in self.taskdb.all_tasks().await?.drain(..) {
-            res.insert(uuid, Task::new(TaskData::new(uuid, tm), depmap.clone()));
+            res.insert(
+                uuid,
+                self.make_task(TaskData::new(uuid, tm), depmap.clone()),
+            );
         }
         Ok(res)
     }
@@ -148,7 +179,7 @@ impl<S: Storage> Replica<S> {
             .pending_task_data()
             .await?
             .into_iter()
-            .map(|taskdata| Task::new(taskdata, depmap.clone()))
+            .map(|taskdata| self.make_task(taskdata, depmap.clone()))
             .collect();
 
         Ok(res)
@@ -268,7 +299,7 @@ impl<S: Storage> Replica<S> {
             .taskdb
             .get_task(uuid)
             .await?
-            .map(move |tm| Task::new(TaskData::new(uuid, tm), depmap)))
+            .map(|tm| self.make_task(TaskData::new(uuid, tm), depmap)))
     }
 
     /// Get an existing task by its UUID, as a [`TaskData`](crate::TaskData).
@@ -327,15 +358,12 @@ impl<S: Storage> Replica<S> {
         // Check for task existence without building the depmap if it doesn't exist.
         if let Some(taskdata) = self.get_task_data(uuid).await? {
             let depmap = self.dependency_map(false).await?;
-            return Ok(Task::new(taskdata, depmap));
+            return Ok(self.make_task(taskdata, depmap));
         }
         // The returned Task only ever queries the depmap for its own UUID, and a
         // brand-new task has no dependencies or dependents, so an empty map yields the
         // same result as a full scan here, without the cost of a full scan..
-        Ok(Task::new(
-            TaskData::create(uuid, ops),
-            Arc::new(DependencyMap::new()),
-        ))
+        Ok(self.make_task(TaskData::create(uuid, ops), Arc::new(DependencyMap::new())))
     }
 
     /// Create a new, empty task with the given UUID.  This is useful for importing tasks, but
