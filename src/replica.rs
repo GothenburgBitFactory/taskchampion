@@ -1213,13 +1213,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn config_set_get_unset() {
+    async fn config_insert_get_remove() {
         let mut rep = Replica::new(InMemoryStorage::new());
 
         let mut config = rep.get_config("topic").await.unwrap();
         let mut ops = Operations::new();
-        config.set("k1", Some("v1".into()), &mut ops).unwrap();
-        config.set("k2", Some("v2".into()), &mut ops).unwrap();
+        config.insert("k1", "v1", &mut ops).unwrap();
+        config.insert("k2", "v2", &mut ops).unwrap();
         assert_eq!(config.get("k1"), Some("v1"));
 
         // Not stored until committed.
@@ -1239,7 +1239,7 @@ mod tests {
         assert_eq!(other.get("k1"), None);
 
         let mut ops = Operations::new();
-        config.set("k1", None, &mut ops).unwrap();
+        config.remove("k1", &mut ops).unwrap();
         rep.commit_operations(ops).await.unwrap();
         let config = rep.get_config("topic").await.unwrap();
         assert_eq!(config.get("k1"), None);
@@ -1255,7 +1255,7 @@ mod tests {
         let mut t = rep.create_task(task_uuid, &mut ops).await.unwrap();
         t.set_status(Status::Pending, &mut ops).unwrap();
         let mut config = rep.get_config("topic").await.unwrap();
-        config.set("key", Some("value".into()), &mut ops).unwrap();
+        config.insert("key", "value", &mut ops).unwrap();
         rep.commit_operations(ops).await.unwrap();
 
         let config_uuid = config::config_uuid("topic");
@@ -1299,7 +1299,7 @@ mod tests {
         let mut ops = Operations::new();
         ops.push(Operation::UndoPoint);
         let mut config = rep.get_config("topic").await?;
-        config.set("key", Some("value".into()), &mut ops)?;
+        config.insert("key", "value", &mut ops)?;
         rep.commit_operations(ops).await?;
         assert_eq!(rep.get_config("topic").await?.get("key"), Some("value"));
 
@@ -1333,7 +1333,7 @@ mod tests {
         let mut config = rep.get_config("topic").await.unwrap();
         let mut ops = Operations::new();
         assert!(matches!(
-            config.set("status", Some("pending".into()), &mut ops),
+            config.insert("status", "pending", &mut ops),
             Err(Error::Usage(_))
         ));
         assert!(ops.is_empty());
