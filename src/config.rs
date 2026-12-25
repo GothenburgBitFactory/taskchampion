@@ -22,9 +22,13 @@ const STATUS_KEY: &str = "status";
 /// documentation](https://gothenburgbitfactory.org/taskchampion/config.html) for the record
 /// format and the rules for topic names.
 ///
+/// The methods follow those of [`HashMap`](std::collections::HashMap), except that those making
+/// changes also take an `ops` argument and can fail.
+///
 /// Get a `Config` with [`Replica::get_config`](crate::Replica::get_config). Like
 /// [`Task`](crate::Task), a `Config` is a snapshot of the replica at a moment in time, and
-/// changes made with [`Config::set`] are not stored until the operations are committed.
+/// changes made with [`Config::insert`] and [`Config::remove`] are not stored until the operations
+/// are committed.
 ///
 /// See the documentation for [`crate::Replica`] for background on the `ops` arguments to methods
 /// on this type.
@@ -57,46 +61,85 @@ impl Config {
         self.data.as_ref().and_then(|d| d.get(key))
     }
 
-    /// Enumerate the keys of all settings in this configuration, in arbitrary order.
-    pub fn keys(&self) -> impl Iterator<Item = &str> {
-        self.data
-            .iter()
-            .flat_map(|d| d.properties())
-            .map(|k| k.as_str())
-            .filter(|k| *k != STATUS_KEY)
+    /// Check whether a setting is set.
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.get(key).is_some()
     }
 
-    /// Set or remove a setting, adding the necessary operations to `ops`.
+    /// Get the number of settings in this configuration.
+    pub fn len(&self) -> usize {
+        self.iter().count()
+    }
+
+    /// Check whether this configuration has no settings.
+    pub fn is_empty(&self) -> bool {
+        self.iter().next().is_none()
+    }
+
+    /// Enumerate the settings in this configuration as (key, value) pairs, in arbitrary order.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.data
+            .iter()
+            .flat_map(|d| d.iter())
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .filter(|(k, _)| *k != STATUS_KEY)
+    }
+
+    /// Enumerate the keys of all settings in this configuration, in arbitrary order.
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.iter().map(|(k, _)| k)
+    }
+
+    /// Set a setting, adding the necessary operations to `ops`, and return its previous value, if
+    /// any.
     ///
-    /// Setting a value to `None` removes the setting. It is not an error to remove a setting that
-    /// is not set. The record for this topic is created when a value is first set.
+    /// The record for this topic is created when a value is first set. As with all changes, the new
+    /// value is not stored in the replica until `ops` is committed.
     ///
-    /// The key `status` is reserved and cannot be set.
-    pub fn set(
+    /// The key `status` is reserved, and using it is an error.
+    pub fn insert(
         &mut self,
         key: impl Into<String>,
-        value: Option<String>,
+        value: impl Into<String>,
         ops: &mut Operations,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         let key = key.into();
-        if key == STATUS_KEY {
-            return Err(Error::Usage(format!(
-                "Configuration key `{STATUS_KEY}` is reserved"
-            )));
-        }
-        let data = match (&mut self.data, &value) {
-            (Some(data), _) => data,
-            // Removing a setting from a record that does not exist does nothing.
-            (None, None) => return Ok(()),
-            (None, Some(_)) => {
-                let mut data = TaskData::create(self.uuid, ops);
-                data.update(STATUS_KEY, Some(CONFIG_STATUS.into()), ops);
-                self.data.insert(data)
-            }
-        };
-        data.update(key, value, ops);
-        Ok(())
+        check_key(&key)?;
+        let old_value = self.get(&key).map(String::from);
+        let data = self.data.get_or_insert_with(|| {
+            let mut data = TaskData::create(self.uuid, ops);
+            data.update(STATUS_KEY, Some(CONFIG_STATUS.into()), ops);
+            data
+        });
+        data.update(key, Some(value.into()), ops);
+        Ok(old_value)
     }
+
+    /// Remove a setting, adding the necessary operation to `ops`, and return its previous value, if
+    /// any.
+    ///
+    /// Removing a setting that is not set does nothing. As with all changes, the removal is not
+    /// stored in the replica until `ops` is committed.
+    ///
+    /// The key `status` is reserved, and using it is an error.
+    pub fn remove(&mut self, key: &str, ops: &mut Operations) -> Result<Option<String>> {
+        check_key(key)?;
+        let old_value = self.get(key).map(String::from);
+        if let (Some(data), Some(_)) = (&mut self.data, &old_value) {
+            data.update(key, None, ops);
+        }
+        Ok(old_value)
+    }
+}
+
+/// Check that a key can be used as a setting.
+fn check_key(key: &str) -> Result<()> {
+    if key == STATUS_KEY {
+        return Err(Error::Usage(format!(
+            "Configuration key `{STATUS_KEY}` is reserved"
+        )));
+    }
+    Ok(())
 }
 
 /// Get the UUID of the configuration record for the given topic.
@@ -144,6 +187,11 @@ mod test {
             Uuid::new_v5(&CONFIG_NAMESPACE, b"iteration")
         );
         assert_ne!(config_uuid("iteration"), config_uuid("urgency"));
+        // This is the example in docs/src/config.md.
+        assert_eq!(
+            config_uuid("_example"),
+            Uuid::from_u128(0xa6aca8d5_1a75_5d98_b10f_7a454f0b65b8)
+        );
     }
 
     #[test]
@@ -179,15 +227,19 @@ mod test {
         let config = Config::new("topic".into(), None);
         assert_eq!(config.topic(), "topic");
         assert_eq!(config.get("key"), None);
+        assert!(!config.contains_key("key"));
+        assert_eq!(config.len(), 0);
+        assert!(config.is_empty());
+        assert_eq!(config.iter().count(), 0);
         assert_eq!(config.keys().count(), 0);
     }
 
     #[test]
-    fn first_set_creates_record() {
+    fn first_insert_creates_record() {
         let mut config = Config::new("topic".into(), None);
         let uuid = config_uuid("topic");
         let mut ops = Operations::new();
-        config.set("key", Some("value".into()), &mut ops).unwrap();
+        config.insert("key", "value", &mut ops).unwrap();
         assert_eq!(config.get("key"), Some("value"));
 
         let ops: Vec<_> = ops.into_iter().collect();
@@ -202,37 +254,79 @@ mod test {
             if *u == uuid && property == "key" && value.as_deref() == Some("value"))
         );
 
-        // A second set only updates the key.
+        // A second insert only updates the key.
         let mut ops = Operations::new();
-        config.set("key", Some("new".into()), &mut ops).unwrap();
+        config.insert("key", "new", &mut ops).unwrap();
         assert_eq!(ops.len(), 1);
         assert_eq!(config.get("key"), Some("new"));
     }
 
     #[test]
-    fn unset_without_record_is_noop() {
+    fn remove_without_record_is_noop() {
         let mut config = Config::new("topic".into(), None);
         let mut ops = Operations::new();
-        config.set("key", None, &mut ops).unwrap();
+        assert_eq!(config.remove("key", &mut ops).unwrap(), None);
         assert!(ops.is_empty());
         assert_eq!(config.get("key"), None);
+    }
+
+    #[test]
+    fn insert_and_remove_return_old_value() {
+        let mut config = Config::new("topic".into(), None);
+        let mut ops = Operations::new();
+        assert_eq!(config.insert("key", "v1", &mut ops).unwrap(), None);
+        assert_eq!(
+            config.insert("key", "v2", &mut ops).unwrap(),
+            Some("v1".into())
+        );
+        assert_eq!(config.remove("key", &mut ops).unwrap(), Some("v2".into()));
+        assert_eq!(config.get("key"), None);
+
+        // The record still exists, but removing a missing key adds no operations.
+        let mut ops = Operations::new();
+        assert_eq!(config.remove("key", &mut ops).unwrap(), None);
+        assert!(ops.is_empty());
+    }
+
+    #[test]
+    fn iterate() {
+        let mut config = Config::new("topic".into(), None);
+        let mut ops = Operations::new();
+        config.insert("k1", "v1", &mut ops).unwrap();
+        config.insert("k2", "v2", &mut ops).unwrap();
+
+        let mut settings: Vec<_> = config.iter().collect();
+        settings.sort();
+        assert_eq!(settings, vec![("k1", "v1"), ("k2", "v2")]);
+        assert_eq!(config.len(), 2);
+        assert!(!config.is_empty());
+        assert!(config.contains_key("k1"));
+        assert!(!config.contains_key("k3"));
     }
 
     #[test]
     fn status_is_hidden_and_reserved() {
         let mut config = Config::new("topic".into(), None);
         let mut ops = Operations::new();
-        config.set("key", Some("value".into()), &mut ops).unwrap();
+        config.insert("key", "value", &mut ops).unwrap();
         assert_eq!(config.keys().collect::<Vec<_>>(), vec!["key"]);
+        assert_eq!(config.iter().collect::<Vec<_>>(), vec![("key", "value")]);
         assert_eq!(config.get("status"), None);
+        assert!(!config.contains_key("status"));
+        assert_eq!(config.len(), 1);
+
+        // A record with only a status has no settings.
+        config.remove("key", &mut ops).unwrap();
+        assert_eq!(config.len(), 0);
+        assert!(config.is_empty());
 
         let mut ops = Operations::new();
         assert!(matches!(
-            config.set("status", Some("pending".into()), &mut ops),
+            config.insert("status", "pending", &mut ops),
             Err(Error::Usage(_))
         ));
         assert!(matches!(
-            config.set("status", None, &mut ops),
+            config.remove("status", &mut ops),
             Err(Error::Usage(_))
         ));
         assert!(ops.is_empty());

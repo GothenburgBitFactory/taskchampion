@@ -26,7 +26,7 @@ async fn config_syncs_between_replicas() -> anyhow::Result<()> {
     t.set_description("a task".into(), &mut ops)?;
     t.set_status(Status::Pending, &mut ops)?;
     let mut config = rep1.get_config("_test").await?;
-    config.set("color", Some("blue".into()), &mut ops)?;
+    config.insert("color", "blue", &mut ops)?;
     rep1.commit_operations(ops).await?;
     rep1.sync(&mut server, false).await?;
 
@@ -41,7 +41,7 @@ async fn config_syncs_between_replicas() -> anyhow::Result<()> {
 
     // A change on rep2 makes its way back to rep1.
     let mut ops = Operations::new();
-    config.set("color", Some("green".into()), &mut ops)?;
+    config.insert("color", "green", &mut ops)?;
     rep2.commit_operations(ops).await?;
     rep2.sync(&mut server, false).await?;
     rep1.sync(&mut server, false).await?;
