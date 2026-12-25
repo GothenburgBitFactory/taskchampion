@@ -3,7 +3,7 @@
 Some settings belong with the user's task data rather than with any one application, so that every replica agrees on them.
 TaskChampion stores such settings in the replica itself, grouped by topic, where they synchronize like tasks.
 
-Use `Replica::get_config(topic)` to read a topic's settings, and `Config::set` to change them.
+Use `Replica::get_config(topic)` to read a topic's settings, and `Config::insert` and `Config::remove` to change them.
 As with tasks, changes are recorded as operations and take effect when committed, and they can be undone.
 
 ## Record Format
@@ -15,6 +15,28 @@ Each topic is stored as one record in the task database:
 - Every other key is a setting, with a string value. `status` cannot be used as a setting.
 
 The record is created when a setting is first set.
+
+For example, suppose an application keeps its display settings in a private topic named `_example`.
+This topic and its settings are only an illustration.
+Its record would have the UUID `a6aca8d5-1a75-5d98-b10f-7a454f0b65b8`, which is `v5(CONFIG_NAMESPACE, "_example")`, and these properties:
+
+```json
+{
+  "status": "config",
+  "color": "blue",
+  "week_start": "monday"
+}
+```
+
+This code creates that record:
+
+```rust,ignore
+let mut ops = Operations::new();
+let mut config = replica.get_config("_example").await?;
+config.insert("color", "blue", &mut ops)?;
+config.insert("week_start", "monday", &mut ops)?;
+replica.commit_operations(ops).await?;
+```
 
 ## Topic Names
 
