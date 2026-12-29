@@ -41,6 +41,24 @@ When an iterative task is closed, the `due`, `scheduled`, `wait` and `until` are
 
 Additionally, each iterative task records its position in the series in an `iter_count` property. This is used to end iterative tasks that have a specific number of iterations requested. 
 
+## Time Zones
+
+The next occurrence is computed in a particular time zone, so that a task due at 08:00 stays at 08:00 across daylight-saving changes, and "every Monday" means Monday where the user is. The time zone is the first of these that is set:
+
+1. The task's `iter_tz` property, which is either an IANA name such as `America/New_York`, or `local` for the local time zone of the replica that completes the task.
+2. The user's time zone, which is the `tz` setting in the `iteration` topic of the [replica configuration](./config.md#iteration), as an IANA name.
+3. The local time zone of the replica that completes the task.
+
+The local time zone is not available on WASM, where UTC is used instead.
+
+The first two are synchronized, so every replica schedules the task in the same time zone.
+
+An `iter_tz` that is not recognized is an error when the task is made iterative or completed, and leaves the task's status unchanged, so that the front end can prompt the user to correct it.
+
+An unrecognized user time zone is rejected when it is set. One can still arrive by sync, for example from a replica with newer time zone data. It is then ignored, with a warning in the log, so that a single bad setting cannot prevent every iterative task from being completed.
+
+While it is ignored, tasks completed on that replica are scheduled in its local time zone, so their next dates can be off, for example by an hour after a daylight-saving change. Correcting the setting fixes how later occurrences are computed, but does not move dates that were already set. A front end can detect the problem by passing the current value back to `Config::insert`, which returns an error if it is not recognized. The likely cause is a time zone added after this version was released, which updating the application fixes. Otherwise, choosing the time zone again replaces the value on every replica.
+
 ## RRULE Based Iteration Definition
 
 There are a lot of ways to define iteration periods, which can be extremely complex. "Every four years on the second Tuesday in November", "The first weekday that isn't a Monday, on or after the 15th of April", and "Weekly on Monday, Tuesday, Thursday and Friday, except for the third Friday of the month" are all real-world examples.
@@ -92,6 +110,7 @@ The property changes, where `self` is the task being completed and `successor` i
 | entry             | unchanged      | now                |
 | iter_count        | unchanged      | `self`'s + 1       |
 | iter, iter_type   | none (cleared) | copied from `self` |
+| iter_tz           | none (cleared) | copied from `self` |
 | `dep_<UUID>`      | unchanged      | none               |
 | `annotation_<ts>` | unchanged      | none               |
 | `tag_<tag>`       | unchanged      | copied from `self` |
@@ -137,9 +156,9 @@ All applications that haven’t been updated to recognize the Iterative status m
 
 ### Scheduling Timezone and Cross-Replica Convergence
 
-Schedules are computed in the completing replica's local timezone.
+Unless a [time zone](#time-zones) is set for the task or the user, schedules are computed in the completing replica's local timezone.
 
-If two replicas in different timezones complete the same occurrence before syncing, each computes the next occurrence in its own timezone. Because the successor UUID is deterministic, both replicas still produce the same successor task rather than duplicates.
+In that case, if two replicas in different timezones complete the same occurrence before syncing, each computes the next occurrence in its own timezone. Because the successor UUID is deterministic, both replicas still produce the same successor task rather than duplicates.
 
 The successor's `due`, `scheduled`, and `wait` are separate operations, so they are not resolved as a group: each field is resolved independently, in a last-writer-wins system by that operation's own timestamp. In principle this means a successor could take `due` from one replica and `scheduled` from another. In practice, this could only happen if the task was simultaneously completed in different timezones in a way that interleaved the completion times.
 

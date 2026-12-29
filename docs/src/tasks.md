@@ -46,16 +46,17 @@ A status of `config` marks a [replica configuration](./config.md) record rather 
 
 ### Iterative Tasks
 
-Iterative tasks, described in [Iterative Tasks](./iterative-tasks.md), are the one form of repetition TaskChampion does implement, under the `iterative` status. They use three further keys.
+Iterative tasks, described in [Iterative Tasks](./iterative-tasks.md), are the one form of repetition TaskChampion does implement, under the `iterative` status. They use four further keys.
 
-Two are set by the user, or by a front end on the user's behalf, and are treated as UDAs:
+Three are set by the user, or by a front end on the user's behalf, and are treated as UDAs:
 
 - `iter` - the iteration schedule, as a TaskWarrior-style shorthand, an ISO-8601 duration, a natural-language phrase, or a raw RRULE. A task with `iterative` status must have a non-empty value here
 - `iter_type` - how the next occurrence is anchored: `fixed`, `fixed+`, or `chained`. A task with `iterative` status must have one of these
+- `iter_tz` - optionally, the [time zone](./iterative-tasks.md#time-zones) the task is scheduled in: an IANA name such as `America/New_York`, or `local`
 
 A task with `iterative` status must also have at least one of `due`, `scheduled` or `wait`, which the schedule is anchored on.
 
-The third is a recognized key rather than a UDA.
+The fourth is a recognized key rather than a UDA.
 
 - `iter_count` - this instance's 1-based position in the series, used to stop at the rule's `COUNT`
 

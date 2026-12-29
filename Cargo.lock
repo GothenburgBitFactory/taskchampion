@@ -2875,6 +2875,7 @@ dependencies = [
  "aws-smithy-runtime-api",
  "aws-smithy-types",
  "chrono",
+ "chrono-tz",
  "flate2",
  "getrandom 0.4.4",
  "glob",

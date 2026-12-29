@@ -15,7 +15,7 @@ pub(crate) use iter::IterType;
 pub use status::Status;
 pub use tag::Tag;
 pub use task::Task;
-#[cfg(feature = "iterative-tasks")]
-pub(crate) use time::local_tz;
 pub use time::utc_timestamp;
+#[cfg(feature = "iterative-tasks")]
+pub(crate) use time::{local_tz, parse_tz};
 pub(crate) use time::{utc_now, Timestamp};

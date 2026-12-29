@@ -1,4 +1,6 @@
 use crate::errors::{Error, Result};
+#[cfg(feature = "iterative-tasks")]
+use crate::task::parse_tz;
 use crate::{Operations, TaskData};
 use uuid::Uuid;
 
@@ -11,6 +13,14 @@ const CONFIG_NAMESPACE: Uuid = Uuid::from_u128(0x56796115_4208_573c_905e_3356f7d
 
 /// The value of the `status` property that marks a record as a configuration record.
 pub(crate) const CONFIG_STATUS: &str = "config";
+
+/// The topic for settings that apply to iterative tasks.
+#[cfg(feature = "iterative-tasks")]
+pub(crate) const ITERATION_TOPIC: &str = "iteration";
+
+/// The setting in [`ITERATION_TOPIC`] for the user's time zone, as an IANA name.
+#[cfg(feature = "iterative-tasks")]
+pub(crate) const ITERATION_TZ: &str = "tz";
 
 /// The property that holds [`CONFIG_STATUS`]. It is not available as a setting.
 const STATUS_KEY: &str = "status";
@@ -96,7 +106,8 @@ impl Config {
     /// The record for this topic is created when a value is first set. As with all changes, the new
     /// value is not stored in the replica until `ops` is committed.
     ///
-    /// The key `status` is reserved, and using it is an error.
+    /// The key `status` is reserved, and using it is an error. So is an invalid value for a setting
+    /// that TaskChampion itself uses, such as an unrecognized time zone.
     pub fn insert(
         &mut self,
         key: impl Into<String>,
@@ -104,14 +115,17 @@ impl Config {
         ops: &mut Operations,
     ) -> Result<Option<String>> {
         let key = key.into();
+        let value = value.into();
         check_key(&key)?;
+        #[cfg(feature = "iterative-tasks")]
+        check_time_zone(&self.topic, &key, &value)?;
         let old_value = self.get(&key).map(String::from);
         let data = self.data.get_or_insert_with(|| {
             let mut data = TaskData::create(self.uuid, ops);
             data.update(STATUS_KEY, Some(CONFIG_STATUS.into()), ops);
             data
         });
-        data.update(key, Some(value.into()), ops);
+        data.update(key, Some(value), ops);
         Ok(old_value)
     }
 
@@ -137,6 +151,17 @@ fn check_key(key: &str) -> Result<()> {
     if key == STATUS_KEY {
         return Err(Error::Usage(format!(
             "Configuration key `{STATUS_KEY}` is reserved"
+        )));
+    }
+    Ok(())
+}
+
+/// Check that the value is a recognized time zone, if this setting is the user's time zone.
+#[cfg(feature = "iterative-tasks")]
+fn check_time_zone(topic: &str, key: &str, value: &str) -> Result<()> {
+    if topic == ITERATION_TOPIC && key == ITERATION_TZ && parse_tz(value).is_none() {
+        return Err(Error::Usage(format!(
+            "Time zone {value:?} is not a recognized IANA time zone name"
         )));
     }
     Ok(())
@@ -220,6 +245,28 @@ mod test {
                 "{topic:?} should be invalid"
             );
         }
+    }
+
+    #[cfg(feature = "iterative-tasks")]
+    #[test]
+    fn insert_checks_time_zone() {
+        let mut ops = Operations::new();
+        let mut config = Config::new(ITERATION_TOPIC.into(), None);
+        for tz in ["Nowhere", "local", ""] {
+            assert!(matches!(
+                config.insert(ITERATION_TZ, tz, &mut ops),
+                Err(Error::Usage(_))
+            ));
+        }
+        assert!(ops.is_empty());
+        config
+            .insert(ITERATION_TZ, "America/New_York", &mut ops)
+            .unwrap();
+        assert_eq!(config.get(ITERATION_TZ), Some("America/New_York"));
+
+        // The same key means nothing in another topic.
+        let mut config = Config::new("_other".into(), None);
+        config.insert(ITERATION_TZ, "Nowhere", &mut ops).unwrap();
     }
 
     #[test]
