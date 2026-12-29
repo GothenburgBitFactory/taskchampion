@@ -83,7 +83,7 @@
 
         <nav id="sidebar" class="sidebar" aria-label="Table of contents">
             <div class="sidebar-scrollbox">
-                <ol class="chapter"><li class="chapter-item expanded "><a href="introduction.html"><strong aria-hidden="true">1.</strong> Introduction</a></li><li class="chapter-item expanded "><a href="usage.html"><strong aria-hidden="true">2.</strong> Usage</a></li><li class="chapter-item expanded "><a href="tasks.html"><strong aria-hidden="true">3.</strong> Task Model</a></li><li><ol class="section"><li class="chapter-item expanded "><a href="iterative-tasks.html"><strong aria-hidden="true">3.1.</strong> Iterative Tasks</a></li></ol></li><li class="chapter-item expanded "><a href="sync.html"><strong aria-hidden="true">4.</strong> Synchronization and the Sync Server</a></li><li><ol class="section"><li class="chapter-item expanded "><a href="sync-model.html"><strong aria-hidden="true">4.1.</strong> Synchronization Model</a></li><li class="chapter-item expanded "><a href="snapshots.html"><strong aria-hidden="true">4.2.</strong> Snapshots</a></li><li class="chapter-item expanded "><a href="sync-protocol.html"><strong aria-hidden="true">4.3.</strong> Server-Replica Protocol</a></li><li class="chapter-item expanded "><a href="encryption.html"><strong aria-hidden="true">4.4.</strong> Encryption</a></li><li class="chapter-item expanded "><a href="http.html"><strong aria-hidden="true">4.5.</strong> HTTP Implementation</a></li><li class="chapter-item expanded "><a href="object-store.html"><strong aria-hidden="true">4.6.</strong> Object-Store Implementation</a></li></ol></li><li class="chapter-item expanded "><a href="internals.html"><strong aria-hidden="true">5.</strong> Internal Details</a></li><li><ol class="section"><li class="chapter-item expanded "><a href="storage.html"><strong aria-hidden="true">5.1.</strong> Replica Storage</a></li><li class="chapter-item expanded "><a href="taskdb.html"><strong aria-hidden="true">5.2.</strong> Task Database</a></li></ol></li></ol>            </div>
+                <ol class="chapter"><li class="chapter-item expanded "><a href="introduction.html"><strong aria-hidden="true">1.</strong> Introduction</a></li><li class="chapter-item expanded "><a href="usage.html"><strong aria-hidden="true">2.</strong> Usage</a></li><li class="chapter-item expanded "><a href="tasks.html"><strong aria-hidden="true">3.</strong> Task Model</a></li><li><ol class="section"><li class="chapter-item expanded "><a href="iterative-tasks.html"><strong aria-hidden="true">3.1.</strong> Iterative Tasks</a></li></ol></li><li class="chapter-item expanded "><a href="config.html"><strong aria-hidden="true">4.</strong> Replica Configuration</a></li><li class="chapter-item expanded "><a href="sync.html"><strong aria-hidden="true">5.</strong> Synchronization and the Sync Server</a></li><li><ol class="section"><li class="chapter-item expanded "><a href="sync-model.html"><strong aria-hidden="true">5.1.</strong> Synchronization Model</a></li><li class="chapter-item expanded "><a href="snapshots.html"><strong aria-hidden="true">5.2.</strong> Snapshots</a></li><li class="chapter-item expanded "><a href="sync-protocol.html"><strong aria-hidden="true">5.3.</strong> Server-Replica Protocol</a></li><li class="chapter-item expanded "><a href="encryption.html"><strong aria-hidden="true">5.4.</strong> Encryption</a></li><li class="chapter-item expanded "><a href="http.html"><strong aria-hidden="true">5.5.</strong> HTTP Implementation</a></li><li class="chapter-item expanded "><a href="object-store.html"><strong aria-hidden="true">5.6.</strong> Object-Store Implementation</a></li></ol></li><li class="chapter-item expanded "><a href="internals.html"><strong aria-hidden="true">6.</strong> Internal Details</a></li><li><ol class="section"><li class="chapter-item expanded "><a href="storage.html"><strong aria-hidden="true">6.1.</strong> Replica Storage</a></li><li class="chapter-item expanded "><a href="taskdb.html"><strong aria-hidden="true">6.2.</strong> Task Database</a></li></ol></li></ol>            </div>
             <div id="sidebar-resize-handle" class="sidebar-resize-handle"></div>
         </nav>
 
@@ -223,6 +223,7 @@ Reconciling these two changes on a sync operation would result in one change win
 <li><code>dep_&lt;uuid&gt;</code> - indicates this task depends on another task identified by <code>&lt;uuid&gt;</code>; the value is ignored; for example, <code>dep_8c4fed9c-c0d2-40c2-936d-36fc44e084a0</code></li>
 </ul>
 <p>Note that while TaskChampion recognizes &quot;R&quot; as a status, it does not implement recurrence directly.</p>
+<p>A status of <code>config</code> marks a <a href="./config.html">replica configuration</a> record rather than a task.</p>
 <h3 id="iterative-tasks"><a class="header" href="#iterative-tasks">Iterative Tasks</a></h3>
 <p>Iterative tasks, described in <a href="./iterative-tasks.html">Iterative Tasks</a>, are the one form of repetition TaskChampion does implement, under the <code>iterative</code> status. They use three further keys.</p>
 <p>Two are set by the user, or by a front end on the user's behalf, and are treated as UDAs:</p>
@@ -332,6 +333,54 @@ The application defining a UDA defines the format of the value.</p>
 <p>If two replicas in different timezones complete the same occurrence before syncing, each computes the next occurrence in its own timezone. Because the successor UUID is deterministic, both replicas still produce the same successor task rather than duplicates.</p>
 <p>The successor's <code>due</code>, <code>scheduled</code>, and <code>wait</code> are separate operations, so they are not resolved as a group: each field is resolved independently, in a last-writer-wins system by that operation's own timestamp. In principle this means a successor could take <code>due</code> from one replica and <code>scheduled</code> from another. In practice, this could only happen if the task was simultaneously completed in different timezones in a way that interleaved the completion times.</p>
 <p>Either way the result converges to a single valid successor that self-corrects on the next completion, not duplicate tasks or corruption.</p>
+<div style="break-before: page; page-break-before: always;"></div><h1 id="replica-configuration"><a class="header" href="#replica-configuration">Replica Configuration</a></h1>
+<p>Some settings belong with the user's task data rather than with any one application, so that every replica agrees on them.
+TaskChampion stores such settings in the replica itself, grouped by topic, where they synchronize like tasks.</p>
+<p>Use <code>Replica::get_config(topic)</code> to read a topic's settings, and <code>Config::insert</code> and <code>Config::remove</code> to change them.
+As with tasks, changes are recorded as operations and take effect when committed, and they can be undone.</p>
+<h2 id="record-format"><a class="header" href="#record-format">Record Format</a></h2>
+<p>Each topic is stored as one record in the task database:</p>
+<ul>
+<li>The record's UUID is <code>v5(CONFIG_NAMESPACE, topic)</code>, where <code>CONFIG_NAMESPACE</code> is <code>56796115-4208-573c-905e-3356f7d5e992</code>, itself derived as <code>v5(NAMESPACE_URL, &quot;taskchampion-config&quot;)</code>.</li>
+<li>The record's <code>status</code> is <code>config</code>.</li>
+<li>Every other key is a setting, with a string value. <code>status</code> cannot be used as a setting.</li>
+</ul>
+<p>The record is created when a setting is first set.</p>
+<p>For example, suppose an application keeps its display settings in a private topic named <code>_example</code>.
+This topic and its settings are only an illustration.
+Its record would have the UUID <code>a6aca8d5-1a75-5d98-b10f-7a454f0b65b8</code>, which is <code>v5(CONFIG_NAMESPACE, &quot;_example&quot;)</code>, and these properties:</p>
+<pre><code class="language-json">{
+  &quot;status&quot;: &quot;config&quot;,
+  &quot;color&quot;: &quot;blue&quot;,
+  &quot;week_start&quot;: &quot;monday&quot;
+}
+</code></pre>
+<p>This code creates that record:</p>
+<pre><code class="language-rust ignore">let mut ops = Operations::new();
+let mut config = replica.get_config(&quot;_example&quot;).await?;
+config.insert(&quot;color&quot;, &quot;blue&quot;, &amp;mut ops)?;
+config.insert(&quot;week_start&quot;, &quot;monday&quot;, &amp;mut ops)?;
+replica.commit_operations(ops).await?;
+</code></pre>
+<h2 id="topic-names"><a class="header" href="#topic-names">Topic Names</a></h2>
+<p>Topic names consist of lowercase ASCII letters, digits, and <code>-</code>.
+A name may begin with a single <code>_</code> to mark a private or experimental topic, such as one used by a single application.
+Other names are an error.</p>
+<h2 id="configuration-records-and-tasks"><a class="header" href="#configuration-records-and-tasks">Configuration Records and Tasks</a></h2>
+<p>Configuration records are not tasks.
+The <code>Replica</code> methods that return tasks (<code>all_tasks</code>, <code>all_task_data</code>, <code>all_task_uuids</code>, <code>get_task</code> and <code>get_task_data</code>) skip them.
+They are reached only through <code>get_config</code>.
+Configuration records are never in the working set.</p>
+<p>TaskChampion stores settings for any topic, but acts only on the topics for features it implements itself.
+Other topics are interpreted by the applications that use them.</p>
+<h2 id="designing-settings"><a class="header" href="#designing-settings">Designing Settings</a></h2>
+<p>Replicas synchronize each key separately, and when two replicas change the same key, one change wins.
+So keep one value per key.
+Do not pack a list into a single key: two replicas each adding an item would lose one of the additions.
+Instead, use one key per item, much as tasks use <code>tag_&lt;tag&gt;</code> keys (see <a href="./tasks.html#atomicity">Atomicity</a>).</p>
+<h2 id="registered-topics"><a class="header" href="#registered-topics">Registered Topics</a></h2>
+<p>Topics are documented here as they are defined.
+None are registered yet.</p>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="synchronization-and-the-sync-server"><a class="header" href="#synchronization-and-the-sync-server">Synchronization and the Sync Server</a></h1>
 <p>This section covers <em>synchronization</em> of <em>replicas</em> containing the same set of tasks.
 A replica can perform all operations locally without connecting to a sync server, then share those operations with other replicas when it connects.
