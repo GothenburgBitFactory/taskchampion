@@ -16,8 +16,12 @@ pub enum Status {
 }
 
 impl Status {
-    /// Get a Status from the string value in a TaskMap
-    pub(crate) fn from_taskmap(s: &str) -> Status {
+    /// Get a Status from the string value in a TaskMap.
+    ///
+    /// The value must match exactly, including case. Any other value results in
+    /// [`Status::Unknown`] containing that value. This includes "iterative" when the
+    /// `iterative-tasks` feature is not enabled.
+    pub fn from_taskmap(s: &str) -> Status {
         match s {
             "pending" => Status::Pending,
             "completed" => Status::Completed,
@@ -29,8 +33,11 @@ impl Status {
         }
     }
 
-    /// Get the 1-character value for this status to use in the TaskMap.
-    pub(crate) fn to_taskmap(&self) -> &str {
+    /// Get the string value for this status to use in the TaskMap.
+    ///
+    /// This is the inverse of [`Status::from_taskmap`]. Note that it differs from the `Display`
+    /// implementation, which gives the name of the variant, such as "Pending".
+    pub fn to_taskmap(&self) -> &str {
         match self {
             Status::Pending => "pending",
             Status::Completed => "completed",
@@ -89,6 +96,15 @@ mod test {
             Status::from_taskmap("something-else"),
             Status::Unknown("something-else".into())
         );
+    }
+
+    #[test]
+    fn unknown_round_trip() {
+        for s in ["waiting", "Pending", "pend", ""] {
+            let status = Status::from_taskmap(s);
+            assert_eq!(status, Status::Unknown(s.into()));
+            assert_eq!(status.to_taskmap(), s);
+        }
     }
 
     #[test]
