@@ -2267,6 +2267,27 @@ mod test_setup_iterative_task {
     }
 
     #[tokio::test]
+    async fn test_first_weekday_with_count_advances_a_month() {
+        mock_tz::set(rrule::Tz::UTC);
+        // 2027-01-07 is the first Thursday of January.
+        let first_thursday = Utc.with_ymd_and_hms(2027, 1, 7, 12, 0, 0).unwrap();
+        mock_time::set(first_thursday);
+        let (mut replica, mut task, mut ops, uuid) =
+            setup_iterative_task("FREQ=MONTHLY;BYDAY=1TH;COUNT=3", "fixed").await;
+        task.set_status(Status::Completed, &mut ops).unwrap();
+        replica.commit_operations(ops).await.unwrap();
+        mock_time::reset();
+        mock_tz::reset();
+
+        let succ = replica.get_task(successor_of(uuid)).await.unwrap().unwrap();
+        assert_eq!(
+            succ.get_due(),
+            Some(Utc.with_ymd_and_hms(2027, 2, 4, 12, 0, 0).unwrap()),
+            "the first Thursday of January should advance to the first Thursday of February"
+        );
+    }
+
+    #[tokio::test]
     async fn test_chained_weekdays_advances_a_day_not_a_week() {
         mock_tz::set(rrule::Tz::UTC);
         for (completed_on, expected_next) in [
