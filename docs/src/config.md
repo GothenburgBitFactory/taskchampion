@@ -64,4 +64,13 @@ Instead, use one key per item, much as tasks use `tag_<tag>` keys (see [Atomicit
 ## Registered Topics
 
 Topics are documented here as they are defined.
-None are registered yet.
+
+### `iteration`
+
+Settings for [iterative tasks](./iterative-tasks.md).
+
+- `tz` - the user's time zone, as an [IANA name](https://en.wikipedia.org/wiki/List_of_tz_database_time_zones) such as `America/New_York`.
+  Iterative tasks are scheduled in this time zone unless they have their own.
+  Setting an unrecognized name is an error.
+  If this is not set, each replica uses its local time zone.
+  See [Time Zones](./iterative-tasks.md#time-zones).

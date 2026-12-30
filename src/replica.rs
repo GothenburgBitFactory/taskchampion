@@ -123,9 +123,10 @@ impl<S: Storage> Replica<S> {
     /// This does not include [configuration records](Replica::get_config).
     pub async fn all_tasks(&mut self) -> Result<HashMap<Uuid, Task>> {
         let depmap = self.dependency_map(false).await?;
+        let make_task = self.task_maker().await?;
         let mut res = HashMap::new();
         for (uuid, tm) in self.all_task_maps().await? {
-            res.insert(uuid, Task::new(TaskData::new(uuid, tm), depmap.clone()));
+            res.insert(uuid, make_task(TaskData::new(uuid, tm), depmap.clone()));
         }
         Ok(res)
     }
@@ -172,14 +173,31 @@ impl<S: Storage> Replica<S> {
             .filter(|tm| !is_config_record(uuid, tm)))
     }
 
+    /// Get a function to make a [`Task`] that uses the current replica configuration.
+    async fn task_maker(&mut self) -> Result<impl Fn(TaskData, Arc<DependencyMap>) -> Task> {
+        #[cfg(feature = "iterative-tasks")]
+        let user_tz: Option<Arc<str>> = self
+            .get_config(config::ITERATION_TOPIC)
+            .await?
+            .get(config::ITERATION_TZ)
+            .map(Arc::from);
+        Ok(move |data, depmap| {
+            let task = Task::new(data, depmap);
+            #[cfg(feature = "iterative-tasks")]
+            let task = task.with_user_tz(user_tz.clone());
+            task
+        })
+    }
+
     /// Get an array containing all pending tasks
     pub async fn pending_tasks(&mut self) -> Result<Vec<Task>> {
         let depmap = self.dependency_map(false).await?;
+        let make_task = self.task_maker().await?;
         let res = self
             .pending_task_data()
             .await?
             .into_iter()
-            .map(|taskdata| Task::new(taskdata, depmap.clone()))
+            .map(|taskdata| make_task(taskdata, depmap.clone()))
             .collect();
 
         Ok(res)
@@ -297,10 +315,11 @@ impl<S: Storage> Replica<S> {
     /// This returns None for a [configuration record](Replica::get_config).
     pub async fn get_task(&mut self, uuid: Uuid) -> Result<Option<Task>> {
         let depmap = self.dependency_map(false).await?;
+        let make_task = self.task_maker().await?;
         Ok(self
             .get_task_map(uuid)
             .await?
-            .map(move |tm| Task::new(TaskData::new(uuid, tm), depmap)))
+            .map(move |tm| make_task(TaskData::new(uuid, tm), depmap)))
     }
 
     /// Get an existing task by its UUID, as a [`TaskData`](crate::TaskData).
@@ -376,15 +395,16 @@ impl<S: Storage> Replica<S> {
     /// Use [Uuid::new_v4] to invent a new task ID, if necessary. If the task already
     /// exists, it is returned.
     pub async fn create_task(&mut self, uuid: Uuid, ops: &mut Operations) -> Result<Task> {
+        let make_task = self.task_maker().await?;
         // Check for task existence without building the depmap if it doesn't exist.
         if let Some(taskdata) = self.get_task_data(uuid).await? {
             let depmap = self.dependency_map(false).await?;
-            return Ok(Task::new(taskdata, depmap));
+            return Ok(make_task(taskdata, depmap));
         }
         // The returned Task only ever queries the depmap for its own UUID, and a
         // brand-new task has no dependencies or dependents, so an empty map yields the
         // same result as a full scan here, without the cost of a full scan..
-        Ok(Task::new(
+        Ok(make_task(
             TaskData::create(uuid, ops),
             Arc::new(DependencyMap::new()),
         ))

@@ -5,10 +5,12 @@ use crate::errors::{Error, Result};
 use crate::storage::TaskMap;
 use crate::task::utc_now;
 #[cfg(feature = "iterative-tasks")]
-use crate::task::{iter, local_tz, IterType};
+use crate::task::{iter, local_tz, parse_tz, IterType};
 use crate::{Operations, TaskData};
 use chrono::prelude::*;
 use log::trace;
+#[cfg(feature = "iterative-tasks")]
+use log::warn;
 #[cfg(feature = "iterative-tasks")]
 use rrule::RRuleSet;
 use std::convert::AsRef;
@@ -49,6 +51,11 @@ pub struct Task {
 
     // True if an operation has alredy been emitted to update the `modified` property.
     updated_modified: bool,
+
+    // The user's time zone from the replica configuration, if set. This is not parsed until it is
+    // needed, so that an invalid value does not prevent reading tasks.
+    #[cfg(feature = "iterative-tasks")]
+    user_tz: Option<Arc<str>>,
 }
 
 impl PartialEq for Task {
@@ -110,7 +117,16 @@ impl Task {
             data,
             depmap,
             updated_modified: false,
+            #[cfg(feature = "iterative-tasks")]
+            user_tz: None,
         }
+    }
+
+    /// Set the user's time zone, from the replica configuration.
+    #[cfg(feature = "iterative-tasks")]
+    pub(crate) fn with_user_tz(mut self, user_tz: Option<Arc<str>>) -> Task {
+        self.user_tz = user_tz;
+        self
     }
 
     /// Convert this Task into a TaskData.
@@ -371,6 +387,32 @@ impl Task {
             .or_else(|| self.get_wait())
     }
 
+    /// The time zone in which this task is scheduled: the task's own, or else the user's, or else
+    /// the local time zone.
+    ///
+    /// An unrecognized `iter_tz` is an error, described by the string, as it can be corrected on the
+    /// task. An unrecognized user time zone is ignored, so that it cannot block completing every
+    /// iterative task. `Config::insert` rejects those, but one could still arrive by sync, such as
+    /// from a replica with newer time zone data.
+    #[cfg(feature = "iterative-tasks")]
+    fn schedule_tz(&self) -> std::result::Result<rrule::Tz, String> {
+        if let Some(name) = self.data.get("iter_tz") {
+            if name == "local" {
+                return Ok(local_tz());
+            }
+            return parse_tz(name).ok_or_else(|| {
+                format!("iter_tz {name:?} is not an IANA time zone name or 'local'")
+            });
+        }
+        if let Some(name) = &self.user_tz {
+            if let Some(tz) = parse_tz(name) {
+                return Ok(tz);
+            }
+            warn!("ignoring unrecognized time zone {name:?} in the replica configuration");
+        }
+        Ok(local_tz())
+    }
+
     #[cfg(feature = "iterative-tasks")]
     fn set_iterative_status(&mut self, ops: &mut Operations) -> Result<()> {
         if let Some(iter) = self.data.get("iter") {
@@ -397,7 +439,10 @@ impl Task {
                     "Iterative tasks require a 'due', 'scheduled' or 'wait' date.".into(),
                 ));
             };
-            let dt_start = anchor_date.with_timezone(&local_tz());
+            let tz = self
+                .schedule_tz()
+                .map_err(|e| Error::Usage(format!("Invalid time zone: {e}.")))?;
+            let dt_start = anchor_date.with_timezone(&tz);
             // Check that the `iter` is parseable
             iter::bake(iter, dt_start)?;
             // Set the initial series count if not set. 1-based, since it is a count.
@@ -461,16 +506,19 @@ impl Task {
             let set = set.limit();
             (&set).into_iter().find(|d| *d > cutoff).map(|d| d.to_utc())
         };
+        let tz = self
+            .schedule_tz()
+            .map_err(|e| Error::Iterative(format!("Task {uuid}: {e}.")))?;
         // Anchor the schedule off the highest-priority present date.
         let anchor_old = self
             .schedule_anchor()
-            .map(|t| t.with_timezone(&local_tz()))
+            .map(|t| t.with_timezone(&tz))
             .ok_or_else(|| {
                 Error::Iterative(format!(
                     "Task {uuid}: has no due, scheduled or wait date to schedule from. Add one with `task edit`."
                 ))
             })?;
-        let now_local = utc_now().with_timezone(&local_tz());
+        let now_local = utc_now().with_timezone(&tz);
         let next_anchor = match iter_type {
             IterType::Fixed => {
                 // First occurrence strictly after the anchor date.
@@ -542,6 +590,9 @@ impl Task {
         self.set_timestamp(Prop::End.as_ref(), Some(now), ops)?;
         self.set_value("iter", None, ops)?;
         self.set_value("iter_type", None, ops)?;
+        if self.data.has("iter_tz") {
+            self.set_value("iter_tz", None, ops)?;
+        }
         Ok(())
     }
 
@@ -602,12 +653,12 @@ impl Task {
 
         // Advance each present date by the same delta as the anchor, with local
         // DST awareness.
-        let naive_delta =
-            next_anchor.with_timezone(&local_tz()).naive_local() - anchor_old.naive_local();
+        let tz = anchor_old.timezone();
+        let naive_delta = next_anchor.with_timezone(&tz).naive_local() - anchor_old.naive_local();
         let raw_delta = next_anchor - anchor_old.with_timezone(&Utc);
         let shift = |date: Timestamp| -> Timestamp {
-            let naive = date.with_timezone(&local_tz()).naive_local() + naive_delta;
-            match local_tz().from_local_datetime(&naive) {
+            let naive = date.with_timezone(&tz).naive_local() + naive_delta;
+            match tz.from_local_datetime(&naive) {
                 chrono::LocalResult::Single(t) => t.with_timezone(&Utc),
                 chrono::LocalResult::Ambiguous(earliest, _) => earliest.with_timezone(&Utc),
                 // Nonexistent local time due to spring-forward, leap seconds etc:
@@ -2414,6 +2465,203 @@ mod test_setup_iterative_task {
             chrono::NaiveDate::from_ymd_opt(2026, 3, 8).unwrap()
         );
         assert_eq!(due, Utc.with_ymd_and_hms(2026, 3, 8, 12, 0, 0).unwrap());
+    }
+
+    // 08:00 EST in New York (UTC-5), the day before US spring-forward.
+    fn before_spring_forward() -> Timestamp {
+        Utc.with_ymd_and_hms(2026, 3, 7, 13, 0, 0).unwrap()
+    }
+
+    // 08:00 EDT in New York the next day.
+    fn next_in_new_york() -> Timestamp {
+        Utc.with_ymd_and_hms(2026, 3, 8, 12, 0, 0).unwrap()
+    }
+
+    // The same time the next day in a zone with no change of offset, such as UTC.
+    fn next_in_utc() -> Timestamp {
+        Utc.with_ymd_and_hms(2026, 3, 8, 13, 0, 0).unwrap()
+    }
+
+    /// Commit a daily task due at `before_spring_forward`. The caller must have mocked the time.
+    async fn setup_tz_task() -> (Replica<InMemoryStorage>, Uuid) {
+        let (mut replica, _, ops, uuid) = setup_iterative_task("daily", "fixed").await;
+        replica.commit_operations(ops).await.unwrap();
+        (replica, uuid)
+    }
+
+    async fn set_user_tz(replica: &mut Replica<InMemoryStorage>, tz: Option<&str>) {
+        let mut ops = Operations::new();
+        let mut config = replica.get_config("iteration").await.unwrap();
+        match tz {
+            Some(tz) => config.insert("tz", tz, &mut ops).unwrap(),
+            None => config.remove("tz", &mut ops).unwrap(),
+        };
+        replica.commit_operations(ops).await.unwrap();
+    }
+
+    /// Write the configuration record directly, as `Config::insert` rejects an invalid time zone.
+    async fn set_raw_user_tz(replica: &mut Replica<InMemoryStorage>, tz: &str) {
+        let mut ops = Operations::new();
+        let mut data = TaskData::create(crate::config::config_uuid("iteration"), &mut ops);
+        data.update("status", Some("config".into()), &mut ops);
+        data.update("tz", Some(tz.into()), &mut ops);
+        replica.commit_operations(ops).await.unwrap();
+    }
+
+    /// Complete the task, without committing, and return the due date of its successor.
+    fn complete_for_next_due(mut task: Task) -> Result<Timestamp> {
+        let successor = successor_of(task.get_uuid());
+        let mut ops = Operations::new();
+        if let Err(e) = task.set_status(Status::Completed, &mut ops) {
+            assert!(ops.is_empty(), "a failed completion should change nothing");
+            return Err(e);
+        }
+        Ok(ops
+            .iter()
+            .find_map(|op| match op {
+                crate::Operation::Update {
+                    uuid,
+                    property,
+                    value: Some(value),
+                    ..
+                } if *uuid == successor && property == "due" => {
+                    Some(utc_timestamp(value.parse().unwrap()))
+                }
+                _ => None,
+            })
+            .expect("successor should have a due date"))
+    }
+
+    #[tokio::test]
+    async fn test_user_tz_applies_to_all_tasks() {
+        mock_tz::set(rrule::Tz::UTC);
+        mock_time::set(before_spring_forward());
+        let (mut replica, uuid) = setup_tz_task().await;
+        let before = replica.get_task(uuid).await.unwrap().unwrap();
+        set_user_tz(&mut replica, Some("America/New_York")).await;
+
+        // Each method that returns a Task applies the setting.
+        let mut ops = Operations::new();
+        let mut new_task = replica.create_task(Uuid::new_v4(), &mut ops).await.unwrap();
+        for (prop, value) in [("iter", "daily"), ("iter_type", "fixed")] {
+            new_task
+                .set_value(prop, Some(value.into()), &mut ops)
+                .unwrap();
+        }
+        new_task
+            .set_due(Some(before_spring_forward()), &mut ops)
+            .unwrap();
+        new_task.set_status(Status::Iterative, &mut ops).unwrap();
+        for task in [
+            replica.get_task(uuid).await.unwrap().unwrap(),
+            replica.all_tasks().await.unwrap().remove(&uuid).unwrap(),
+            replica.pending_tasks().await.unwrap().remove(0),
+            replica.create_task(uuid, &mut ops).await.unwrap(),
+            new_task,
+        ] {
+            assert_eq!(complete_for_next_due(task).unwrap(), next_in_new_york());
+        }
+
+        // A Task is a snapshot, so one fetched earlier is not affected.
+        assert_eq!(complete_for_next_due(before).unwrap(), next_in_utc());
+
+        // Without the setting, the local time zone is used again.
+        set_user_tz(&mut replica, None).await;
+        let task = replica.get_task(uuid).await.unwrap().unwrap();
+        assert_eq!(complete_for_next_due(task).unwrap(), next_in_utc());
+        mock_time::reset();
+        mock_tz::reset();
+    }
+
+    #[rstest::rstest]
+    #[case::local_by_default("UTC", None, None, false)]
+    #[case::user_over_local("UTC", Some("America/New_York"), None, true)]
+    #[case::task_over_local("UTC", None, Some("America/New_York"), true)]
+    #[case::task_over_user("UTC", Some("Asia/Tokyo"), Some("America/New_York"), true)]
+    #[case::task_local_over_user("America/New_York", Some("Asia/Tokyo"), Some("local"), true)]
+    #[case::task_over_invalid_user("UTC", Some("Nowhere"), Some("America/New_York"), true)]
+    #[case::local_over_invalid_user("UTC", Some("Nowhere"), None, false)]
+    #[tokio::test]
+    async fn test_tz_precedence(
+        #[case] local: &str,
+        #[case] user: Option<&str>,
+        #[case] task_tz: Option<&str>,
+        #[case] new_york: bool,
+    ) {
+        mock_tz::set(parse_tz(local).unwrap());
+        mock_time::set(before_spring_forward());
+        let (mut replica, uuid) = setup_tz_task().await;
+        if let Some(user) = user {
+            set_raw_user_tz(&mut replica, user).await;
+        }
+        let mut task = replica.get_task(uuid).await.unwrap().unwrap();
+        task.set_value("iter_tz", task_tz.map(String::from), &mut Operations::new())
+            .unwrap();
+        let expected = if new_york {
+            next_in_new_york()
+        } else {
+            next_in_utc()
+        };
+        assert_eq!(complete_for_next_due(task).unwrap(), expected);
+        mock_time::reset();
+        mock_tz::reset();
+    }
+
+    #[rstest::rstest]
+    #[case::unrecognized(None, "Nowhere")]
+    #[case::empty(None, "")]
+    #[case::with_valid_user(Some("America/New_York"), "Nowhere")]
+    #[tokio::test]
+    async fn test_invalid_iter_tz_errors(#[case] user: Option<&str>, #[case] iter_tz: &str) {
+        let (mut replica, uuid) = setup_tz_task().await;
+        set_user_tz(&mut replica, user).await;
+        let mut task = replica.get_task(uuid).await.unwrap().unwrap();
+        task.set_value("iter_tz", Some(iter_tz.into()), &mut Operations::new())
+            .unwrap();
+        assert!(matches!(
+            task.set_status(Status::Iterative, &mut Operations::new()),
+            Err(Error::Usage(_))
+        ));
+        assert!(matches!(
+            complete_for_next_due(task),
+            Err(Error::Iterative(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_invalid_user_tz_can_be_found_and_replaced() {
+        mock_tz::set(rrule::Tz::UTC);
+        mock_time::set(before_spring_forward());
+        let (mut replica, uuid) = setup_tz_task().await;
+        set_raw_user_tz(&mut replica, "Nowhere").await;
+
+        // Setting the current value again shows whether it is recognized.
+        let mut config = replica.get_config("iteration").await.unwrap();
+        let current = config.get("tz").unwrap().to_string();
+        assert!(config
+            .insert("tz", current, &mut Operations::new())
+            .is_err());
+
+        set_user_tz(&mut replica, Some("America/New_York")).await;
+        let task = replica.get_task(uuid).await.unwrap().unwrap();
+        assert_eq!(complete_for_next_due(task).unwrap(), next_in_new_york());
+        mock_time::reset();
+        mock_tz::reset();
+    }
+
+    #[tokio::test]
+    async fn test_iter_tz_moves_to_successor() {
+        let (mut replica, uuid) = setup_tz_task().await;
+        let mut ops = Operations::new();
+        let mut task = replica.get_task(uuid).await.unwrap().unwrap();
+        task.set_value("iter_tz", Some("Asia/Tokyo".into()), &mut ops)
+            .unwrap();
+        task.set_status(Status::Completed, &mut ops).unwrap();
+        replica.commit_operations(ops).await.unwrap();
+        let done = replica.get_task(uuid).await.unwrap().unwrap();
+        assert_eq!(done.get_value("iter_tz"), None);
+        let successor = replica.get_task(successor_of(uuid)).await.unwrap().unwrap();
+        assert_eq!(successor.get_value("iter_tz"), Some("Asia/Tokyo"));
     }
 
     #[tokio::test]

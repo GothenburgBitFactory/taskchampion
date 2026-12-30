@@ -25,6 +25,12 @@ pub(crate) fn local_tz() -> Tz {
     return Tz::UTC;
 }
 
+/// Parse an IANA time zone name, such as `America/New_York`. Returns None if it is not recognized.
+#[cfg(feature = "iterative-tasks")]
+pub(crate) fn parse_tz(name: &str) -> Option<Tz> {
+    name.parse::<chrono_tz::Tz>().ok().map(Tz::from)
+}
+
 /// Test-only override of the timezone used by `local_tz`.
 #[cfg(all(feature = "iterative-tasks", test))]
 pub(crate) mod mock_tz {
