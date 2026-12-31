@@ -444,7 +444,8 @@ impl Task {
         // A rule whose UNTIL has passed is an exhausted series rather than an
         // error, so it yields no set instead of failing.
         let anchored_set = |anchor: DateTime<rrule::Tz>| -> Result<Option<RRuleSet>> {
-            match schedule.clone().validate(anchor) {
+            let rule = iter::fit_short_months(iter_str, schedule.clone(), &anchor);
+            match rule.validate(anchor) {
                 Ok(rule) => Ok(Some(RRuleSet::new(anchor).rrule(rule))),
                 Err(rrule::RRuleError::ValidationError(
                     rrule::ValidationError::UntilBeforeStart { .. },
@@ -2304,6 +2305,94 @@ mod test_setup_iterative_task {
         }
         mock_time::reset();
         mock_tz::reset();
+    }
+
+    /// Complete a task that is due on `due` at noon on `completed_on`, and
+    /// return the due date of its successor.
+    async fn next_due(
+        iter: &str,
+        iter_type: &str,
+        due: (i32, u32, u32),
+        completed_on: (i32, u32, u32),
+        tz: rrule::Tz,
+    ) -> (i32, u32, u32) {
+        let noon = |(y, m, d)| tz.with_ymd_and_hms(y, m, d, 12, 0, 0).unwrap();
+        mock_tz::set(tz);
+        mock_time::set(noon(due).to_utc());
+        let (mut replica, mut task, mut ops, uuid) = setup_iterative_task(iter, iter_type).await;
+        mock_time::set(noon(completed_on).to_utc());
+        task.set_status(Status::Completed, &mut ops).unwrap();
+        replica.commit_operations(ops).await.unwrap();
+        mock_time::reset();
+        mock_tz::reset();
+
+        let succ = replica.get_task(successor_of(uuid)).await.unwrap().unwrap();
+        let next = succ.get_due().unwrap().with_timezone(&tz);
+        let date = (next.year(), next.month(), next.day());
+        assert_eq!(next, noon(date), "{iter} should keep the time of day");
+        date
+    }
+
+    #[tokio::test]
+    async fn test_fixed_uses_last_day_of_short_months() {
+        for (iter, due, expected) in [
+            ("monthly", (2027, 1, 28), (2027, 2, 28)),
+            ("monthly", (2027, 1, 29), (2027, 2, 28)),
+            ("monthly", (2027, 1, 31), (2027, 2, 28)),
+            ("monthly", (2028, 1, 31), (2028, 2, 29)),
+            ("monthly", (2027, 3, 31), (2027, 4, 30)),
+            ("2mo", (2027, 12, 31), (2028, 2, 29)),
+            ("quarterly", (2027, 11, 30), (2028, 2, 29)),
+            ("semiannual", (2027, 8, 31), (2028, 2, 29)),
+            ("yearly", (2028, 2, 29), (2029, 2, 28)),
+            ("P6M", (2027, 8, 31), (2028, 2, 29)),
+            ("every 6 months", (2027, 8, 31), (2028, 2, 29)),
+        ] {
+            let next = next_due(iter, "fixed", due, due, rrule::Tz::UTC).await;
+            assert_eq!(next, expected, "{iter} from {due:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fixed_plus_uses_last_day_of_short_months() {
+        for (completed_on, expected) in [
+            ((2027, 2, 10), (2027, 2, 28)),
+            // Months that have the 31st still use it.
+            ((2027, 3, 10), (2027, 3, 31)),
+            ((2027, 4, 10), (2027, 4, 30)),
+        ] {
+            let due = (2027, 1, 31);
+            let next = next_due("monthly", "fixed+", due, completed_on, rrule::Tz::UTC).await;
+            assert_eq!(next, expected, "completed on {completed_on:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_chained_uses_last_day_of_short_months() {
+        let due = (2027, 8, 20);
+        let next = next_due("6mo", "chained", due, (2027, 8, 31), rrule::Tz::UTC).await;
+        assert_eq!(next, (2028, 2, 29));
+    }
+
+    #[tokio::test]
+    async fn test_short_months_use_the_local_day() {
+        // Noon on January 29 in Auckland is still January 28 in UTC.
+        let due = (2027, 1, 29);
+        let next = next_due("monthly", "fixed", due, due, rrule::Tz::Pacific__Auckland).await;
+        assert_eq!(next, (2027, 2, 28));
+    }
+
+    #[tokio::test]
+    async fn test_rules_with_their_own_days_skip_short_months() {
+        for iter in [
+            "FREQ=MONTHLY",
+            "FREQ=MONTHLY;BYMONTHDAY=31",
+            "monthly on the 31st",
+        ] {
+            let due = (2027, 1, 31);
+            let next = next_due(iter, "fixed", due, due, rrule::Tz::UTC).await;
+            assert_eq!(next, (2027, 3, 31), "{iter}");
+        }
     }
 
     #[tokio::test]

@@ -64,6 +64,8 @@ For all the advantages of RRules, they are a unique syntax that (almost) no one 
 
 The rrule generator tries to parse the `iter` value as raw RRULE first, then the TaskWarrior shorthand parser, then ISO-8601, then `text2rrule`.
 
+RFC 5545 skips a month that does not have the day of the anchor, so `FREQ=MONTHLY` goes from January 31 to March 31. Raw RRules keep this behavior. In the other three forms, a plain interval of months or years, such as `monthly`, `P6M` or `every 3 months`, uses the last day of such a month instead: `monthly` goes from January 31 to February 28. In `fixed` tasks the next occurrence then counts from that new date. To always use the last day of the month, use `FREQ=MONTHLY;BYMONTHDAY=-1`.
+
 ## Iterative Task Flow
 
 At any moment a series has one live Iterative task, handled like any other task. Each time it is completed it is replaced by a successor with a new deterministically derived UUID, so the live UUID advances over the life of the series. The completed instances remain as records. Iterative tasks need special handling in only two places.
