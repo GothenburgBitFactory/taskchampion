@@ -1,5 +1,5 @@
 use crate::errors::{Error, Result};
-use chrono::DateTime;
+use chrono::{DateTime, Datelike, Month};
 pub(crate) use rrule::RRule;
 use rrule::{Frequency, NWeekday, RRuleSet, Tz, Unvalidated, Weekday};
 use std::str::FromStr;
@@ -50,6 +50,31 @@ pub(super) fn without_count(rule: &RRule<Unvalidated>) -> Result<RRule<Unvalidat
             "Could not rebuild rule {stripped:?} without its COUNT: {e}"
         ))
     })
+}
+
+/// Use the last day of a month that is too short to have the day of `anchor`.
+///
+/// RFC 5545 skips such a month, so every month from January 31 would go straight
+/// to March 31, and every 6 months from August 31 would take a whole year. That
+/// is kept for raw RRULEs, and for rules that name their own days.
+pub(super) fn fit_short_months(
+    iter: &str,
+    rule: RRule<Unvalidated>,
+    anchor: &DateTime<Tz>,
+) -> RRule<Unvalidated> {
+    let is_raw = RRule::<Unvalidated>::from_str(iter).is_ok();
+    // Every month has the first 28 days.
+    if anchor.day() <= 28 || is_raw || selects_within_period(&rule) {
+        return rule;
+    }
+    let rule = match rule.get_freq() {
+        Frequency::Monthly => rule,
+        Frequency::Yearly if anchor.month() == 2 => rule.by_month(&[Month::February]),
+        _ => return rule,
+    };
+    // The last one of these days that the month has.
+    rule.by_month_day((28..=anchor.day() as i8).collect())
+        .by_set_pos(vec![-1])
 }
 
 /// Parse an `iter` value and check that it can make a usable schedule
